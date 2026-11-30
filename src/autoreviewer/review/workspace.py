@@ -12,7 +12,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
+import signal
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -72,19 +74,29 @@ def _env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
 
 async def run_git(root: Path, *args: str, env: Mapping[str, str] | None = None) -> str:
     command = ["git", *(part for setting in _SAFE_CONFIG for part in ("-c", setting)), *args]
-    process = await asyncio.create_subprocess_exec(
-        *command,
-        cwd=root,
-        env=_env(env),
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+    spawn = asyncio.create_task(
+        asyncio.create_subprocess_exec(
+            *command,
+            cwd=root,
+            env=_env(env),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
     )
     try:
+        # Cancellation during spawn must not lose the handle to the group we just created.
+        process = await asyncio.shield(spawn)
         stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=GIT_TIMEOUT_S)
-    except TimeoutError:
-        process.kill()
-        await process.wait()
+    except (TimeoutError, asyncio.CancelledError) as error:
+        process = await spawn
+        # Git may have exited while a helper still holds the output pipes open.
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        await process.communicate()  # drain any buffered output and wait for Git
+        if isinstance(error, asyncio.CancelledError):
+            raise
         raise GitError(f"git {args[0]} timed out after {GIT_TIMEOUT_S:g}s") from None
     if process.returncode != 0:
         raise GitError(f"git {args[0]} failed: {stderr.decode(errors='replace').strip()[:500]}")
