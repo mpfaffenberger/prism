@@ -6,6 +6,8 @@ After=network-online.target
 [Container]
 Image=localhost/prism:latest
 ContainerName=prism
+# Reap orphaned helpers instead of leaving the Python receiver as PID 1.
+RunInit=true
 # No published port: Caddy reaches it as prism:8000 on homelab-public.
 Network=homelab-public.network
 # App ID, slug, webhook secret (written by deploy/github-app/convert.sh).
