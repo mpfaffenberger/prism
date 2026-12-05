@@ -25,8 +25,21 @@ if TYPE_CHECKING:
 
     from autoreviewer.github import GitHubApp
     from autoreviewer.review.conversation import ConversationDeps
-    from autoreviewer.review.job import AgentFactory, Lens, ReviewDeps
-    from autoreviewer.review.schemas import LensKind, LensReport, SimplifyVerdict, Verification
+    from autoreviewer.review.job import (
+        AdvisoryFactory,
+        AgentFactory,
+        BlockingFactory,
+        Lens,
+        ReviewDeps,
+    )
+    from autoreviewer.review.schemas import (
+        AdvisoryKind,
+        BlockingKind,
+        LensKind,
+        LensReport,
+        SimplifyVerdict,
+        Verification,
+    )
     from autoreviewer.review.simplify import SimplifierFactory
     from autoreviewer.review.workspace import Workspace
 from autoreviewer.web.routing import (
@@ -264,6 +277,163 @@ def select_correctness(pool: ModelPool) -> tuple[AgentFactory, str]:
     return pooled_lens(pool, "correctness", choice), lens_version("pool:" + pool.key(choice[0]))
 
 
+ADVISORY_LENS_KINDS: tuple[AdvisoryKind, ...] = ("dry", "docs", "tests")
+
+
+def enabled_advisory_kinds(settings: Settings) -> tuple[AdvisoryKind, ...]:
+    """Enabled advisory finding kinds (DRY, docs, tests) in display order."""
+    return tuple(kind for kind in ADVISORY_LENS_KINDS if getattr(settings, kind))
+
+
+def _independent_verifier(plan: ModelPlan, finder_role: AgentKind, kind: AgentKind) -> tuple[Model, int]:
+    """`kind`'s configured verifier, falling back to `finder_role`'s verifier if pinning made it match the finder."""
+    finder_model, _ = plan.finder(finder_role)
+    checker_model, checker_compact = plan.verifier(kind)
+    if checker_model.model_name == finder_model.model_name:
+        return plan.verifier(finder_role)
+    return checker_model, checker_compact
+
+
+def blocking_agents(plan: ModelPlan, pinned: Choice | None = None) -> BlockingFactory:
+    """Focused blocking agent (correctness + security in one repo pass) with per-kind independent verifiers."""
+    from autoreviewer.review.agents import blocking_agent, checker_agent, security_references
+    from autoreviewer.review.job import BlockingReview
+
+    if (pool := plan.pool) is not None:
+
+        def pooled(workspace: Workspace) -> BlockingReview:
+            model, target = pinned or plan.overflow_finder or pool.choose()
+
+            def checker_for(kind: BlockingKind) -> Callable[[], Agent[None, Verification]]:
+                def check() -> Agent[None, Verification]:
+                    verifier, compact = pool.check(model.model_name)
+                    return checker_agent(kind, verifier, workspace, compact_at=compact)
+
+                return check
+
+            return BlockingReview(
+                finder=blocking_agent(model, workspace, compact_at=target),
+                verifiers={"correctness": checker_for("correctness"), "security": checker_for("security")},
+                instructions=security_references,
+            )
+
+        return pooled
+
+    finder_model, finder_compact = plan.finder("correctness")
+    corr_model, corr_compact = plan.verifier("correctness")
+    sec_model, sec_compact = _independent_verifier(plan, "correctness", "security")
+    return lambda workspace: BlockingReview(
+        finder=blocking_agent(finder_model, workspace, compact_at=finder_compact),
+        verifiers={
+            "correctness": checker_agent("correctness", corr_model, workspace, compact_at=corr_compact),
+            "security": checker_agent("security", sec_model, workspace, compact_at=sec_compact),
+        },
+        instructions=security_references,
+    )
+
+
+def select_blocking(pool: ModelPool) -> tuple[BlockingFactory, str]:
+    from autoreviewer.review.agents import blocking_version
+
+    choice = pool.choose()
+    return blocking_agents(ModelPlan({}, "", "", {}, pool=pool), choice), blocking_version(
+        "pool:" + pool.key(choice[0])
+    )
+
+
+def advisory_agents(plan: ModelPlan, kinds: tuple[AdvisoryKind, ...], *, include_simplify: bool) -> AdvisoryFactory:
+    """Focused advisory agent combining enabled DRY/docs/tests and optional simplify with per-kind checkers."""
+    from autoreviewer.review.agents import advisory_agent, checker_agent, simplify_checker_agent
+    from autoreviewer.review.job import AdvisoryReview
+
+    if (pool := plan.pool) is not None:
+
+        def pooled(workspace: Workspace) -> AdvisoryReview:
+            model, target = plan.overflow_finder or pool.choose()
+
+            def checker_for(kind: AdvisoryKind) -> Callable[[], Agent[None, Verification]]:
+                def check() -> Agent[None, Verification]:
+                    verifier, compact = pool.check(model.model_name)
+                    return checker_agent(kind, verifier, workspace, compact_at=compact)
+
+                return check
+
+            def simplify_check() -> Agent[None, SimplifyVerdict]:
+                verifier, compact = pool.check(model.model_name)
+                return simplify_checker_agent(verifier, workspace, compact_at=compact)
+
+            return AdvisoryReview(
+                finder=advisory_agent(
+                    model, workspace, kinds=kinds, include_simplify=include_simplify, compact_at=target
+                ),
+                kinds=kinds,
+                verifiers={kind: checker_for(kind) for kind in kinds},
+                simplify_checker=simplify_check if include_simplify else None,
+                max_posted=MAX_ADVISORY_POSTED,
+            )
+
+        return pooled
+
+    finder_role: AgentKind = kinds[0] if kinds else "simplify"
+    finder_model, finder_compact = plan.finder(finder_role)
+    verifiers_resolved: dict[AdvisoryKind, tuple[Model, int]] = {
+        kind: _independent_verifier(plan, finder_role, kind) for kind in kinds
+    }
+    simplify_resolved = _independent_verifier(plan, finder_role, "simplify") if include_simplify else None
+    return lambda workspace: AdvisoryReview(
+        finder=advisory_agent(
+            finder_model, workspace, kinds=kinds, include_simplify=include_simplify, compact_at=finder_compact
+        ),
+        kinds=kinds,
+        verifiers={
+            kind: checker_agent(kind, model, workspace, compact_at=compact)
+            for kind, (model, compact) in verifiers_resolved.items()
+        },
+        simplify_checker=(
+            simplify_checker_agent(simplify_resolved[0], workspace, compact_at=simplify_resolved[1])
+            if simplify_resolved is not None
+            else None
+        ),
+        max_posted=MAX_ADVISORY_POSTED,
+    )
+
+
+def build_review_agents(
+    settings: Settings, plan: ModelPlan
+) -> tuple[
+    AgentFactory,
+    BlockingFactory | None,
+    AdvisoryFactory | None,
+    tuple[Lens, ...],
+    SimplifierFactory | None,
+    str,
+]:
+    """Assemble the review agents for `settings`: 2 focused finders by default, or one per lens when disabled."""
+    from autoreviewer.review.agents import blocking_version, lens_version
+
+    corr = correctness_agents(plan)
+    if not settings.focused_agents:
+        return (
+            corr,
+            None,
+            None,
+            build_lenses(settings, plan),
+            simplifier_agents(plan) if settings.simplify else None,
+            lens_version(settings.models["correctness"], settings.reasoning.get("correctness")),
+        )
+    blocking = blocking_agents(plan) if settings.security else None
+    adv_kinds = enabled_advisory_kinds(settings)
+    advisory = (
+        advisory_agents(plan, adv_kinds, include_simplify=settings.simplify) if adv_kinds or settings.simplify else None
+    )
+    version = (
+        blocking_version(settings.models["correctness"], settings.reasoning.get("correctness"))
+        if blocking is not None
+        else lens_version(settings.models["correctness"], settings.reasoning.get("correctness"))
+    )
+    return corr, blocking, advisory, (), None, version
+
+
 def lens(kind: LensKind, agents: AgentFactory) -> Lens:
     """A lens with its production settings, for the bot and the evals alike. Security reviews the whole PR every
     time (it can block); the others are advice: the changed files only when continuing, and at most
@@ -376,7 +546,7 @@ def conversation_deps(settings: Settings, github: GitHubApp, plan: ModelPlan | N
 
 def overflow_deps(settings: Settings, normal: ReviewDeps, plan: ModelPlan) -> ReviewDeps | None:
     """Change only finders; keep the normal checkout policy, checkers and review limits."""
-    from autoreviewer.review.agents import lens_version
+    from autoreviewer.review.agents import blocking_version, lens_version
 
     if not settings.overflow_repos:
         return None
@@ -400,19 +570,24 @@ def overflow_deps(settings: Settings, normal: ReviewDeps, plan: ModelPlan) -> Re
     models = {**plan.models, **dict.fromkeys(AGENT_KINDS, spec)}
     # Shares the normal plan's resolved checker clients (or its pool, which then places only checks).
     overflow = replace(plan, models=models, overflow_finder=finder)
+    agents, blocking, advisory, lenses, simplifier, _ = build_review_agents(settings, overflow)
+    version = blocking_version(spec) if blocking is not None else lens_version(spec)
     return replace(
         normal,
-        agents=correctness_agents(overflow),
+        agents=agents,
+        blocking=blocking,
+        advisory=advisory,
         select_correctness=None,  # The overflow finder is pinned; the pool must not pick another.
-        simplifier=simplifier_agents(overflow) if settings.simplify else None,
-        lenses=build_lenses(settings, overflow),
+        select_blocking=None,
+        simplifier=simplifier,
+        lenses=lenses,
         models_note=(
             _pool_note(settings.prism, spec)
             if settings.prism and settings.prism.pool
             else models_note(replace(settings, models=models))
         ),
         session_namespace="overflow",  # Its own sessions: no local transcript is sent to an overflow finder.
-        lens_version=lens_version(spec),
+        lens_version=version,
     )
 
 
@@ -423,7 +598,6 @@ def main() -> None:
     from autoreviewer import logs, telemetry
     from autoreviewer.github import GitHubApp, Repo
     from autoreviewer.review import durable
-    from autoreviewer.review.agents import lens_version
     from autoreviewer.review.job import ReviewDeps
     from autoreviewer.review.memory import ReviewMemory, conversation_id
     from autoreviewer.review.workspace import GitHubSource
@@ -438,19 +612,24 @@ def main() -> None:
     github = GitHubApp.from_key(settings.app_id, settings.private_key)
     memory = ReviewMemory(settings.steps_dir)
     plan = ModelPlan.from_settings(settings)
+    agents, blocking, advisory, lenses, simplifier, version = build_review_agents(settings, plan)
+    pool = plan.pool
     deps = ReviewDeps(
         github=github,
         source=GitHubSource(github),
-        agents=correctness_agents(plan),
+        agents=agents,
+        blocking=blocking,
+        advisory=advisory,
         work_dir=settings.work_dir,
         bot_login=settings.bot_login,
         models_note=models_note(settings),
         memory=memory,
-        select_correctness=(lambda: select_correctness(pool)) if (pool := plan.pool) else None,
-        lens_version=lens_version(settings.models["correctness"], settings.reasoning.get("correctness")),
+        select_correctness=(lambda: select_correctness(pool)) if pool is not None and blocking is None else None,
+        select_blocking=(lambda: select_blocking(pool)) if pool is not None and blocking is not None else None,
+        lens_version=version,
         block_at=settings.block_at_priority,
-        simplifier=simplifier_agents(plan) if settings.simplify else None,
-        lenses=build_lenses(settings, plan),
+        simplifier=simplifier,
+        lenses=lenses,
         soft_deadline_s=settings.soft_deadline_minutes * 60,
         hard_deadline_s=settings.hard_deadline_minutes * 60,
     )

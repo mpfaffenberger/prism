@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
@@ -24,6 +24,9 @@ from pydantic_ai_harness.tool_output_limits import READ_TOOL_NAME
 from autoreviewer.review.compaction import review_compaction, tool_output_limits
 from autoreviewer.review.gittools import git_tools
 from autoreviewer.review.schemas import (
+    AdvisoryKind,
+    AdvisoryReport,
+    BlockingReport,
     LensKind,
     LensReport,
     SimplifyReport,
@@ -151,6 +154,94 @@ def lens_version(model_name: str, reasoning: ReasoningEffort | None = None) -> s
         ]
     )
     return hashlib.sha256(material.encode()).hexdigest()[:16]
+
+
+def blocking_instructions() -> str:
+    """Combined instructions for the focused blocking agent (correctness + security in one repo pass)."""
+    header = (
+        "You run both the **correctness** and **security** reviews for this pull request in a single pass.\n"
+        'Tag every finding with `kind="correctness"` for functional defects or `kind="security"` for security '
+        "vulnerabilities. Ignore any line below saying another reviewer covers security or correctness: you "
+        "cover both. Each reported finding is verified by its own independent checker."
+    )
+    return (
+        f"{header}\n\n# Correctness review\n\n{_prompt('correctness.md')}"
+        f"\n\n# Security review\n\n{_prompt('security.md')}"
+    )
+
+
+def blocking_version(model_name: str, reasoning: ReasoningEffort | None = None) -> str:
+    """Fingerprint of the focused blocking conversation (distinct from standalone correctness)."""
+    material = "\n".join(
+        [
+            blocking_instructions(),
+            model_name,
+            f"reasoning={reasoning}",
+            json.dumps(BlockingReport.model_json_schema(), sort_keys=True),
+            ",".join(sorted([*READ_ONLY_TOOL_NAMES, REPORT_TOOL, READ_TOOL_NAME])),
+            LENS_RULES,
+        ]
+    )
+    return hashlib.sha256(material.encode()).hexdigest()[:16]
+
+
+def blocking_agent(
+    model: Model, workspace: Workspace, *, compact_at: int = default_compact_at("correctness")
+) -> Agent[None, BlockingReport]:
+    """Focused blocking finder: reviews correctness and security together in one repo exploration pass."""
+    return _agent(model, workspace, BlockingReport, blocking_instructions(), compact_at)
+
+
+def advisory_instructions(kinds: Sequence[AdvisoryKind], *, include_simplify: bool) -> str:
+    """Combined instructions for the focused advisory agent (enabled DRY/docs/tests and optional simplify)."""
+    enabled_names = [*(f"`{kind}`" for kind in kinds), *(["`simplify` (`suggestions`)"] if include_simplify else [])]
+    finding_kinds = ", ".join(f'"{kind}"' for kind in kinds)
+    lines = [
+        f"You run the enabled advisory reviews ({', '.join(enabled_names)}) for this pull request in a single pass.",
+        "Ignore any line below saying another reviewer covers one of the enabled categories listed here: you cover "
+        "all of them. Never invent findings for categories not included below.",
+    ]
+    if kinds:
+        lines.append(
+            f"Put findings in `findings`, tagged with `kind` in {{{finding_kinds}}}. Rank the most impactful "
+            "findings first per kind; each kind is verified by its own independent checker."
+        )
+    else:
+        lines.append("Return an empty `findings` list.")
+    if include_simplify:
+        lines.append("Put one-click code simplifications in `suggestions` (exact replacements for added lines only).")
+    else:
+        lines.append("Return an empty `suggestions` list.")
+    sections = ["\n".join(lines)]
+    headings: dict[AdvisoryKind, str] = {
+        "dry": '# DRY review (`kind="dry"`)',
+        "docs": '# Docs & contract drift review (`kind="docs"`)',
+        "tests": '# Tests review (`kind="tests"`)',
+    }
+    for kind in kinds:
+        sections.append(f"{headings[kind]}\n\n{_prompt(LENS_PROMPTS[kind][0])}{_references(kind)}")
+    if include_simplify:
+        principles = "\n\n".join(_body(path.read_text()) for path in sorted(PSTACK.glob("principle-*.md")))
+        sections.append(f"# Simplifications (`suggestions`)\n\n{_prompt('simplify.md')}\n{principles}")
+    return "\n\n".join(sections)
+
+
+def advisory_agent(
+    model: Model,
+    workspace: Workspace,
+    *,
+    kinds: Sequence[AdvisoryKind],
+    include_simplify: bool,
+    compact_at: int = default_compact_at("dry"),
+) -> Agent[None, AdvisoryReport]:
+    """Focused advisory finder: reviews enabled DRY/docs/tests and one-click simplifications in one pass."""
+    return _agent(
+        model,
+        workspace,
+        AdvisoryReport,
+        advisory_instructions(kinds, include_simplify=include_simplify),
+        compact_at,
+    )
 
 
 def correctness_agent(

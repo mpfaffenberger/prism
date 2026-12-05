@@ -6,9 +6,11 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from pydantic_ai import Agent
+from pydantic_ai.models import Model
 from pydantic_ai.models.concurrency import ConcurrencyLimitedModel
 
-from autoreviewer.review.agents import lens_version
+from autoreviewer.review.agents import blocking_version, lens_version
 from autoreviewer.review.job import ReviewDeps
 from autoreviewer.review.memory import ReviewMemory
 from autoreviewer.review.workspace import Workspace
@@ -69,12 +71,30 @@ def test_overrides_only_finders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     overflow = overflow_deps(settings, normal, plan)
     assert overflow and overflow.memory is normal.memory and overflow.session_namespace != normal.session_namespace
     assert overflow.source is normal.source and overflow.github is normal.github
-    assert overflow.lens_version == lens_version(spec) and spec in overflow.models_note
+    assert overflow.lens_version == blocking_version(spec) and spec in overflow.models_note
     workspace = Workspace(tmp_path, "base", "head")
-    agents = {spec.kind: spec.agents(workspace) for spec in overflow.lenses}
-    assert overflow.simplifier
-    simplify = overflow.simplifier(workspace)
-    pairs = {**agents, "correctness": overflow.agents(workspace), "simplify": (simplify.propose, simplify.check)}
+    # Default focused mode: 2 focused finders (blocking + advisory), all on the overflow model, with original checkers.
+    assert overflow.blocking and overflow.advisory and overflow.lenses == () and overflow.simplifier is None
+    b = overflow.blocking(workspace)
+    a = overflow.advisory(workspace)
+    assert isinstance(b.finder.model, Model) and b.finder.model.model_name == spec.split(":", 1)[1]
+    assert not isinstance(b.finder.model, ConcurrencyLimitedModel)
+    assert a.finder.model is b.finder.model
+    assert set(b.verifiers) == {"correctness", "security"}
+    assert set(a.verifiers) == {"dry", "docs", "tests"} and a.simplify_checker is not None
+    expected_checkers = [plan.verifier(k)[0] for k in AGENT_KINDS]
+    for checker in (*b.verifiers.values(), *a.verifiers.values(), a.simplify_checker):
+        assert isinstance(checker, Agent) and isinstance(checker.model, Model)
+        assert checker.model is not b.finder.model
+        assert any(checker.model is expected for expected in expected_checkers)
+
+    # Legacy per-lens mode (`PRISM_FOCUSED_AGENTS=false`): one finder per lens.
+    legacy_settings = replace(settings, focused_agents=False)
+    legacy = overflow_deps(legacy_settings, normal, plan)
+    assert legacy and legacy.lens_version == lens_version(spec) and legacy.simplifier
+    agents = {s.kind: s.agents(workspace) for s in legacy.lenses}
+    simplify = legacy.simplifier(workspace)
+    pairs = {**agents, "correctness": legacy.agents(workspace), "simplify": (simplify.propose, simplify.check)}
     assert pairs.keys() == set(AGENT_KINDS)
     for kind in AGENT_KINDS:
         finder, checker = pairs[kind]

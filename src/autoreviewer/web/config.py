@@ -53,6 +53,9 @@ class Settings:
     its evals are in."""
     simplify: bool = True
     """Post optional one-click simplifications of the code a PR adds (see review/simplify.py)."""
+    focused_agents: bool = True
+    """Run 2 focused finders (blocking: correctness+security; advisory: DRY+docs+tests+simplify) instead of
+    one finder per lens, while keeping each category's own independent verifier."""
     block_at_priority: int = 1
     """Confirmed findings at this priority or more urgent (0 = P0 ... 3 = P3) block the merge; 3 blocks on all."""
     soft_deadline_minutes: float = DEFAULT_SOFT_S / 60
@@ -115,6 +118,7 @@ class Settings:
             hard_deadline_minutes=deadlines[1],
             block_at_priority=int(env.get("PRISM_BLOCK_AT_PRIORITY", "1")),
             simplify=parse_bool(env, "PRISM_SIMPLIFY", default=True),
+            focused_agents=parse_bool(env, "PRISM_FOCUSED_AGENTS", default=True),
             security=parse_bool(env, "PRISM_SECURITY", default=True),
             dry=parse_bool(env, "PRISM_DRY", default=True),
             docs=parse_bool(env, "PRISM_DOCS", default=False),
