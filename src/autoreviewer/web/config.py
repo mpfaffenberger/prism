@@ -40,7 +40,8 @@ class Settings:
     logfire_include_content: bool = True
     """Send prompts, model output, and tool results (the reviewed code) to Logfire with each trace."""
     security: bool = True
-    """Run the security lens alongside correctness (see review/pipeline.py, review_lens)."""
+    """Run the security review alongside correctness: part of the blocking finder by default, its own lens with
+    PRISM_FOCUSED_AGENTS=false (see review/pipeline.py)."""
     dry: bool = True
     """Run the DRY lens: new code that re-implements an existing helper, the stdlib, or a dependency."""
     docs: bool = False
@@ -53,6 +54,9 @@ class Settings:
     its evals are in."""
     simplify: bool = True
     """Post optional one-click simplifications of the code a PR adds (see review/simplify.py)."""
+    focused_agents: bool = True
+    """Run 2 focused finders (blocking: correctness+security; advisory: DRY+docs+tests+simplify) instead of
+    one finder per lens, while keeping each category's own independent verifier."""
     block_at_priority: int = 1
     """Confirmed findings at this priority or more urgent (0 = P0 ... 3 = P3) block the merge; 3 blocks on all."""
     soft_deadline_minutes: float = DEFAULT_SOFT_S / 60
@@ -64,9 +68,9 @@ class Settings:
     """At most this many requests at once to each model, across every review (PRISM_MODEL_LANES,
     "model=n,..."; defaults in servers.DEFAULT_MODEL_LANES). Models not listed are unlimited."""
     max_concurrent_jobs: int = 1
-    """One review at a time: each already runs a finder per lens in parallel, about as many as the finders' model
-    has lanes (servers.DEFAULT_MODEL_LANES). Two at once left most requests waiting and pushed both past their
-    deadline."""
+    """One review at a time: each already runs 2 focused finders (blocking and advisory) in parallel, about as
+    many as the finders' model has lanes (servers.DEFAULT_MODEL_LANES). Two at once left most requests waiting
+    and pushed both past their deadline."""
     boodleton_base_url: str = DEFAULT_BASE_URL
     boodleton_api_key: str = field(default="", repr=False)
     models: Mapping[str, str] = field(default_factory=lambda: dict(DEFAULT_MODELS))
@@ -115,6 +119,7 @@ class Settings:
             hard_deadline_minutes=deadlines[1],
             block_at_priority=int(env.get("PRISM_BLOCK_AT_PRIORITY", "1")),
             simplify=parse_bool(env, "PRISM_SIMPLIFY", default=True),
+            focused_agents=parse_bool(env, "PRISM_FOCUSED_AGENTS", default=True),
             security=parse_bool(env, "PRISM_SECURITY", default=True),
             dry=parse_bool(env, "PRISM_DRY", default=True),
             docs=parse_bool(env, "PRISM_DOCS", default=False),

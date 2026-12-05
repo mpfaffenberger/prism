@@ -47,9 +47,10 @@ GitHub ──webhook──▶ Cloudflare ──▶ Caddy :8443 ──▶ prism:8
                      │                               │
         fetch diff + tarball (installation token, held by CODE only)
                      │                               │
-        ┌──── 3 lens agents (parallel) ────┐   conversation agent
-        │ correctness │ DRY │ security     │   (thread history via StepPersistence)
-        └──────────────┬───────────────────┘          │
+        ┌─── 2 focused finders (parallel) ───┐   conversation agent
+        │ blocking (correctness + security)  │   (thread history via StepPersistence)
+        │ advisory (DRY / docs / tests)      │          │
+        └──────────────┬─────────────────────┘          │
                 verifier agent (different model)      │
                        │                              │
                        ▼                              ▼
@@ -102,7 +103,7 @@ Not used, on purpose (YAGNI):
    - the diff: `pulls/{n}/files`, or `compare/{last_reviewed_sha}...{head}` for incremental runs (fall back to the full diff after a force-push);
    - the repo snapshot: `GET /repos/{o}/{r}/tarball/{head_sha}` into a size-capped tmpfs dir. No git binary, and no token in a remote URL.
 3. **Filter.** Drop lockfiles, vendored, generated, and binary files. If the total changed lines exceed `MAX_DIFF_LINES` (≈3000), post one "split this PR" comment and set the check to `neutral`.
-4. **Lenses** (in parallel). One factory, three instruction files. Each returns a report: every qualifying finding (not just the first), an overall verdict, and the files it inspected. A finding below confidence 4 is dropped without a verifier call.
+4. **Finders** (in parallel). By default, 2 focused finders run in parallel (blocking: correctness + security; advisory: enabled DRY/docs/tests, plus simplify when `PRISM_SIMPLIFY` is on); `PRISM_FOCUSED_AGENTS=false` restores one finder per lens. Each returns a report: every qualifying finding (not just the first), an overall verdict, and the files it inspected. A finding below confidence 4 is dropped without a verifier call.
 5. **Verify.** A *different* model re-reads the cited code for each candidate and judges it against a fixed rubric (introduced by this PR, reachable trigger, no unstated assumptions, not intentional, actionable). It returns `confirmed | rejected` with a reason, and may correct the priority. Unconfirmed findings are dropped. Using a second model means the two models' mistakes are less likely to line up, and this step does most of the work on precision.
 6. **Prove** (optional, see [EXECUTION.md](EXECUTION.md)). For confirmed high-severity findings, a repro test runs on head and on base in a throwaway sandbox. Findings that don't reproduce are dropped; bugs already present on base become non-blocking FYIs.
 7. **Dedupe.** Each comment ends with a marker, `<!-- autoreviewer:<fingerprint> p<priority> <kind> -->`; the fingerprint is `sha256(head, kind, path, line)`. Before posting, `posting.Publisher` reads the bot's comments on the PR. A finding is skipped when a comment with its fingerprint is already there (a replayed review), when GitHub shows a comment of the same kind on the same path and line of this head (a superseded review's comment, carried over because the code there didn't change), or when the other lens already posted the same defect; in each case only if that comment is at least as urgent. A comment GitHub marks outdated covers nothing: the code changed.
@@ -489,7 +490,7 @@ the longest prompt was 216k (p99 136k, median 31k), so the cut rejected nothing.
 all five streams fill at once the server could run out of memory. Rollback: delete the `.env` and restart
 `qwen38-flash-next-tf`. Excess requests wait in
 the bot rather than in the model server's queue, where everyone else waits too. One review runs at a time
-(`PRISM_MAX_CONCURRENT_JOBS=1`): a review already runs three Qwen finders in parallel, and two at once left
+(`PRISM_MAX_CONCURRENT_JOBS=1`): a review already runs two finders in parallel, and two at once left
 6 of 9 requests queued at the server and pushed both past their deadline.
 
 ## 8. Subscriptions ("as a service")

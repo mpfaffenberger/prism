@@ -6,6 +6,8 @@ from unittest.mock import Mock
 
 import pytest
 from pydantic import ValidationError
+from pydantic_ai import Agent
+from pydantic_ai.models import Model
 from pydantic_ai.models.concurrency import ConcurrencyLimitedModel
 
 from autoreviewer.config_cli import main
@@ -68,11 +70,18 @@ def test_overflow_finders_with_pool_checks(tmp_path: Path, monkeypatch: pytest.M
     assert overflow and overflow.select_correctness is None and overflow.session_namespace == "overflow"
     assert spec in overflow.models_note and "openai:a" in overflow.models_note
     workspace = Workspace(tmp_path, "base", "head")
-    assert overflow.simplifier
-    simplify = overflow.simplifier(workspace)
-    pairs = [overflow.agents(workspace), *(lens.agents(workspace) for lens in overflow.lenses)]
-    for finder, check in [*pairs, (simplify.propose, simplify.check)]:
-        assert finder.model and finder.model.model_name == spec.split(":", 1)[1]
-        checker = check()
-        assert checker.model and checker.model.model_name in {"a", "b", "c"} - {finder.model.model_name}
+    assert overflow.blocking and overflow.advisory and overflow.lenses == () and overflow.simplifier is None
+    b = overflow.blocking(workspace)
+    a = overflow.advisory(workspace)
+    assert a.simplify_checker is not None
+    for finder, checks in (
+        (b.finder, list(b.verifiers.values())),
+        (a.finder, [*a.verifiers.values(), a.simplify_checker]),
+    ):
+        assert isinstance(finder.model, Model) and finder.model.model_name == spec.split(":", 1)[1]
+        for check in checks:
+            assert callable(check)
+            checker = check()
+            assert isinstance(checker, Agent) and isinstance(checker.model, Model)
+            assert checker.model.model_name in {"a", "b", "c"} - {finder.model.model_name}
     select.assert_not_called()

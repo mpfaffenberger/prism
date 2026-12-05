@@ -26,6 +26,10 @@ CONFIDENCE_HELP = (
 
 LensKind = Literal["security", "dry", "docs", "tests"]
 """Lenses beyond correctness: each reviews the PR fresh and has its own verifier."""
+BlockingKind = Literal["correctness", "security"]
+"""Kinds found by the focused blocking agent; each routes to its own independent verifier."""
+AdvisoryKind = Literal["dry", "docs", "tests"]
+"""Advisory finding kinds bundled into the focused advisory agent."""
 ADVISORY_KINDS = frozenset({"simplify", "dry", "docs", "tests", "lint"})
 """Findings of these kinds are suggestions: they never block a merge, at any priority."""
 
@@ -108,6 +112,50 @@ class SimplifyReport(BaseModel):
 class SimplifyVerdict(BaseModel):
     confirmed: bool = Field(description="True only if the replacement behaves identically and is simpler")
     reason: str = Field(description="One or two sentences: which check failed, or what you verified")
+
+
+class BlockingFinding(Finding):
+    """A candidate finding from the focused blocking agent, tagged for routing to its own verifier."""
+
+    kind: BlockingKind = Field(  # type: ignore[assignment]
+        description='Which check found it: "correctness" for functional bugs, or "security" for vulnerabilities.',
+    )
+
+
+class BlockingReport(BaseModel):
+    """Final report from the focused blocking agent (correctness + security in one repo pass)."""
+
+    findings: list[BlockingFinding] = Field(
+        description="Every qualifying correctness or security defect you found, not just the first. Empty if none.",
+    )
+    overall_correct: bool = Field(
+        description="Whether the change as a whole is correct and secure: no blocking correctness or security defects.",
+    )
+    reviewed: list[str] = Field(
+        description="The changed files you actually inspected (diff and surrounding code), so coverage is visible.",
+    )
+
+
+class AdvisoryFinding(Finding):
+    """A candidate finding from the focused advisory agent, tagged for routing to its own verifier."""
+
+    kind: AdvisoryKind = Field(  # type: ignore[assignment]
+        description='Which advisory check found it: "dry", "docs", or "tests".',
+    )
+
+
+class AdvisoryReport(BaseModel):
+    """Final report from the focused advisory agent (DRY, docs, tests, and one-click simplifications)."""
+
+    findings: list[AdvisoryFinding] = Field(
+        description="Advisory findings for the enabled categories, most impactful first per category.",
+    )
+    suggestions: list[Suggestion] = Field(
+        description="Exact one-click simplification replacements for lines this PR adds; empty if none or disabled.",
+    )
+    reviewed: list[str] = Field(
+        description="The changed files you actually inspected (diff and surrounding code), so coverage is visible.",
+    )
 
 
 class ThreadAnswer(BaseModel):

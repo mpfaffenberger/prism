@@ -73,7 +73,7 @@ async def test_each_agent_gets_its_pinned_model_and_that_models_compaction_point
 
 
 def test_the_footer_names_each_pair_of_models() -> None:
-    note = models_note(settings(models=models_from(PINNED), dry=True))
+    note = models_note(settings(models=models_from(PINNED), dry=True, focused_agents=False))
     assert note == (
         f"correctness and DRY by `{QWEN}`, verified by `{DEEPSEEK}`; security by `{DEEPSEEK}`, verified by `{QWEN}`"
     )

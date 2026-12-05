@@ -138,8 +138,35 @@ async def simplify(
         return result
 
     allowed = {change.path for change in scoped}
+    return await verify_suggestions(
+        run.output.suggestions,
+        pr,
+        simplifier.check,
+        root,
+        progress,
+        allowed=allowed,
+        sessions=sessions,
+        publish=publish,
+        deadline=deadline,
+    )
+
+
+async def verify_suggestions(
+    suggestions: Sequence[Suggestion],
+    pr: PullRequestText,
+    checker: CheckAgent[SimplifyVerdict],
+    root: Path,
+    progress: Progress,
+    *,
+    allowed: set[str],
+    sessions: RoleSessions | None = None,
+    publish: Publish | None = None,
+    deadline: Deadline | None = None,
+) -> SimplifyRun:
+    """Validate proposed simplifications in code, check survivors with `checker`, and publish confirmed ones."""
+    result = SimplifyRun()
     accepted: list[Suggestion] = []
-    for suggestion in run.output.suggestions:
+    for suggestion in suggestions:
         if reason := _invalid(suggestion, pr, root, allowed, accepted):
             result.dropped_by_code.append((suggestion, reason))
             progress.note(f"dropped suggestion {suggestion.path}:{suggestion.start_line}: {reason}")
@@ -165,7 +192,7 @@ async def simplify(
                     ]
                 )
                 verdict = await check_candidate(
-                    simplifier.check, "simplify", subject, _check_prompt(suggestion), watch, sessions
+                    checker, "simplify", subject, _check_prompt(suggestion), watch, sessions
                 )
             except Exception:  # unchecked means unposted
                 logger.warning("checking a suggestion failed", exc_info=True)

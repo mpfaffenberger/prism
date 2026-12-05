@@ -25,7 +25,15 @@ from pathlib import Path
 
 from autoreviewer.github import PublicGitHub, PullRequestReader, Repo
 from autoreviewer.review.deadline import Deadline, checking_cutoff
-from autoreviewer.review.job import AgentFactory, CheckResult, Lens, Reviewed, review_change
+from autoreviewer.review.job import (
+    AdvisoryFactory,
+    AgentFactory,
+    BlockingFactory,
+    CheckResult,
+    Lens,
+    Reviewed,
+    review_change,
+)
 from autoreviewer.review.pipeline import BLOCK_AT_PRIORITY, Outcome
 from autoreviewer.review.render import comment_body, location
 from autoreviewer.review.simplify import SimplifierFactory
@@ -112,6 +120,8 @@ async def review_pr(
     block_at: int = BLOCK_AT_PRIORITY,
     simplifier: SimplifierFactory | None = None,
     lenses: Sequence[Lens] = (),
+    blocking: BlockingFactory | None = None,
+    advisory: AdvisoryFactory | None = None,
     deadline: Deadline | None = None,
 ) -> Report:
     repo = Repo(installation_id=0, owner=ref.owner, name=ref.repo)  # no App installation involved
@@ -128,6 +138,8 @@ async def review_pr(
         block_at=block_at,
         simplifier=simplifier,
         lenses=lenses,
+        blocking=blocking,
+        advisory=advisory,
         deadline=deadline,
     )  # no memory: on-demand reviews always start fresh
     return Report(ref, state.head_sha, state.title, result.outcome if isinstance(result, Reviewed) else result)
@@ -135,7 +147,7 @@ async def review_pr(
 
 def run(argv: list[str] | None = None) -> int:
     from autoreviewer import logs, telemetry
-    from autoreviewer.web.app import ModelPlan, build_lenses, correctness_agents, simplifier_agents
+    from autoreviewer.web.app import ModelPlan, build_review_agents
     from autoreviewer.web.config import Settings
 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -154,15 +166,18 @@ def run(argv: list[str] | None = None) -> int:
         settings.work_dir.mkdir(parents=True, exist_ok=True)
         token = os.environ.get("GITHUB_TOKEN") or None  # optional: private repos, higher API rate limit
         plan = ModelPlan.from_settings(settings)
+        agents, blocking, advisory, lenses, simplifier, _ = build_review_agents(settings, plan)
         review = review_pr(
             ref,
             reader=PublicGitHub(token),
             source=PublicSource(token),
-            agents=correctness_agents(plan),
+            agents=agents,
             work_dir=settings.work_dir,
             block_at=settings.block_at_priority,
-            simplifier=simplifier_agents(plan) if settings.simplify else None,
-            lenses=build_lenses(settings, plan),
+            simplifier=simplifier,
+            lenses=lenses,
+            blocking=blocking,
+            advisory=advisory,
             deadline=Deadline(
                 settings.soft_deadline_minutes * 60, checking_s=checking_cutoff(settings.hard_deadline_minutes * 60)
             ),

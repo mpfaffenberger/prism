@@ -9,9 +9,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from pydantic_ai import Agent, Tool
 from pydantic_ai.capabilities import AbstractCapability
@@ -26,7 +27,19 @@ from autoreviewer.review.diff import ChangedPath, commentable_lines
 from autoreviewer.review.memory import PriorReview
 from autoreviewer.review.progress import Progress
 from autoreviewer.review.render import sanitize
-from autoreviewer.review.schemas import ADVISORY_KINDS, Finding, LensKind, LensReport, Verification
+from autoreviewer.review.schemas import (
+    ADVISORY_KINDS,
+    AdvisoryKind,
+    AdvisoryReport,
+    BlockingFinding,
+    BlockingKind,
+    BlockingReport,
+    Finding,
+    LensKind,
+    LensReport,
+    SimplifyVerdict,
+    Verification,
+)
 from autoreviewer.review.sessions import run_role
 from autoreviewer.web.config import AgentKind, verifier_role
 
@@ -42,6 +55,8 @@ BLOCK_AT_PRIORITY = 1
 """Confirmed findings at this priority or more urgent (P0, P1) block the merge; the rest are advisory."""
 OUT_OF_TIME = "ran out of time"
 """Why a candidate is unverified when the deadline cut its verification off (Outcome.unchecked)."""
+OVER_CAP = "over finding limit"
+"""Why a blocking candidate is unverified when its kind hit the per-kind verification cap (Outcome.over_cap)."""
 MAX_DESCRIPTION_CHARS = 4000
 MAX_LISTED_FILES = 300
 VERIFY_CONCURRENCY = 3
@@ -145,6 +160,10 @@ class Outcome:
             return f"the {' and '.join(failed)} review failed"
         if unchecked := self.unchecked:
             return f"the review ran out of time before checking {len(unchecked)} candidate finding(s)"
+        if over_cap := self.over_cap:
+            return (
+                f"the review hit its {MAX_FINDINGS}-finding limit with {len(over_cap)} candidate finding(s) unchecked"
+            )
         return "the review hit its time limit before covering the whole change"
 
     @property
@@ -154,9 +173,14 @@ class Outcome:
         return [finding for finding, why in self.unverified if why == OUT_OF_TIME]
 
     @property
+    def over_cap(self) -> list[Finding]:
+        """Blocking candidates refused because their kind already reached the per-kind verification limit."""
+        return [finding for finding, why in self.unverified if why == OVER_CAP]
+
+    @property
     def verifier_failed(self) -> list[tuple[Finding, str]]:
         """The rest of `unverified`: candidates whose verifier raised, each with why."""
-        return [(finding, why) for finding, why in self.unverified if why != OUT_OF_TIME]
+        return [(finding, why) for finding, why in self.unverified if why not in (OUT_OF_TIME, OVER_CAP)]
 
     @property
     def reported(self) -> list[Finding]:
@@ -277,15 +301,15 @@ def same_defect(a: Finding, b: Finding) -> bool:
     return {a.kind, b.kind} <= {"correctness", "security"} and (a.path, a.line) == (b.path, b.line)
 
 
-def _dedupe(findings: list[Finding]) -> list[Finding]:
-    seen: set[tuple[str, int]] = set()
-    unique = []
-    # Most urgent, then most confident, first: they win ties on a line and survive the cap.
+def _dedupe(findings: Sequence[Finding]) -> list[Finding]:
+    seen: set[tuple[str, str, int]] = set()
+    unique: list[Finding] = []
+    # Most urgent, then most confident, first: they win ties on a line and survive the per-kind cap.
     for finding in sorted(findings, key=lambda f: (f.priority, -f.confidence)):
-        if (key := (finding.path, finding.line)) not in seen:
+        if (key := (finding.kind, finding.path, finding.line)) not in seen:
             seen.add(key)
             unique.append(finding)
-    return unique[:MAX_FINDINGS]
+    return unique
 
 
 def place(outcome: Outcome, finding: Finding, patch: str) -> bool:
@@ -365,6 +389,7 @@ class Judge:
         outcome: Outcome,
         *,
         kind: Literal["correctness"] | LensKind = "correctness",
+        verifiers: Mapping[BlockingKind, CheckAgent[Verification]] | None = None,
         label: str,
         publish: Publish | None = None,
         limit: int = MAX_FINDINGS,
@@ -372,9 +397,11 @@ class Judge:
         deadline: Deadline | None = None,
     ) -> None:
         """`limit`: how many findings are verified at most, counting only those past the free filters.
+        `verifiers`: when set, routes each finding by its own `kind` to that kind's independent checker.
         `deadline`: its checking cutoff ends the wait for verdicts (see `finish`)."""
         self._pr, self._verifier, self._progress, self._outcome = pr, verifier, progress, outcome
         self._kind: Literal["correctness"] | LensKind = kind
+        self._verifiers = dict(verifiers) if verifiers is not None else None
         self._label, self._publish, self._limit = label, publish, limit
         self._sessions, self._deadline = sessions, deadline
         self._reviewable = {change.path for change in pr.reviewable}
@@ -383,11 +410,19 @@ class Judge:
         self._judged = Finishing()
         """Verifications with their verdict in, which only have their finding left to post. Per task, not per
         line: a replaced report's task shares its line with the replacement and must not pass for it."""
-        self._latest: dict[tuple[str, int], Finding] = {}
-        """The most urgent finding reported for each line: only its verdict counts."""
-        self._filtered: set[tuple[str, int]] = set()
+        self._latest: dict[tuple[str, str, int], Finding] = {}
+        """The most urgent finding reported for each (kind, path, line): only its verdict counts."""
+        self._filtered: set[tuple[str, str, int]] = set()
 
     def toolset(self) -> FunctionToolset[None]:
+        if self._verifiers is not None:
+
+            async def report_blocking(finding: BlockingFinding) -> str:
+                """Report one correctness or security finding now, while you keep reviewing."""
+                return self.submit(finding)
+
+            return FunctionToolset([Tool(report_blocking, name=REPORT_TOOL)])
+
         async def report(finding: Finding) -> str:
             """Report one finding now, while you keep reviewing. Same fields as a finding in the final report."""
             return self.submit(finding)
@@ -406,22 +441,27 @@ class Judge:
             for part in message.parts
             if isinstance(part, ToolReturnPart) and part.tool_name == REPORT_TOOL and part.outcome == "success"
         }
+        schema = BlockingFinding if self._verifiers is not None else Finding
         for message in history:
             if not isinstance(message, ModelResponse):
                 continue
             for part in message.parts:
                 if isinstance(part, ToolCallPart) and part.tool_name == REPORT_TOOL and part.tool_call_id in answered:
                     try:
-                        finding = Finding.model_validate(part.args_as_dict()["finding"])
+                        finding = schema.model_validate(part.args_as_dict()["finding"])
                     except (KeyError, ValueError):
                         continue  # it was answered with a retry, not recorded
                     self.submit(finding)
 
     def submit(self, finding: Finding) -> str:
         """Start verifying `finding`, unless it's out of scope, a hunch, or not more urgent than what was
-        already reported for its line (a strictly more urgent report replaces the earlier one)."""
-        finding = finding.model_copy(update={"kind": self._kind})
-        key = (finding.path, finding.line)
+        already reported for its kind on that line (a strictly more urgent report of the same kind replaces
+        the earlier one)."""
+        if self._verifiers is None:
+            finding = finding.model_copy(update={"kind": self._kind})
+        elif finding.kind not in self._verifiers:
+            return f"Unknown finding kind {finding.kind!r}: not reported."
+        key = (finding.kind, finding.path, finding.line)
         current = self._latest.get(key)
         if current is not None and finding.priority >= current.priority:
             return "Already reported for this line. Keep reviewing."
@@ -431,23 +471,30 @@ class Judge:
         if finding.confidence < MIN_CONFIDENCE:
             self._record(self._outcome.low_confidence, key, finding)
             return "Below the confidence needed to verify it: not reported."
-        if current is None and len(self._latest) >= self._limit:
-            return f"You have reported {self._limit} findings, the most that are checked: not reported."
+        if current is None and sum(1 for k, _, _ in self._latest if k == finding.kind) >= self._limit:
+            if finding.kind not in ADVISORY_KINDS:
+                self._outcome.cut.add(finding.kind)
+                self._record(self._outcome.unverified, key, (finding, OVER_CAP))
+            return f"You have reported {self._limit} {finding.kind} findings, the most that are checked: not reported."
         if current is not None:  # superseded: its verdict (if any) no longer counts
-            self._outcome.unverified[:] = [(f, why) for f, why in self._outcome.unverified if (f.path, f.line) != key]
-            self._outcome.rejected[:] = [(f, why) for f, why in self._outcome.rejected if (f.path, f.line) != key]
+            self._outcome.unverified[:] = [
+                (f, why) for f, why in self._outcome.unverified if (f.kind, f.path, f.line) != key
+            ]
+            self._outcome.rejected[:] = [
+                (f, why) for f, why in self._outcome.rejected if (f.kind, f.path, f.line) != key
+            ]
         self._latest[key] = finding
         self._tasks[asyncio.create_task(self._verify(finding))] = finding
         self._progress.note(f"reported: {finding.title}")
         return "Recorded: it is being verified now and will be posted if confirmed. Keep reviewing."
 
-    def _record[T](self, records: list[T], key: tuple[str, int], record: T) -> None:
-        """Note a finding filtered out without verification, once per line."""
+    def _record[T](self, records: list[T], key: tuple[str, str, int], record: T) -> None:
+        """Note a finding filtered out without verification, once per (kind, path, line)."""
         if key not in self._filtered:
             self._filtered.add(key)
             records.append(record)
 
-    async def finish(self, findings: list[Finding]) -> None:
+    async def finish(self, findings: Sequence[Finding]) -> None:
         """Verify the final report's findings that weren't reported along the way, and wait for their verdicts
         until the checking cutoff. A candidate still unjudged then is not posted: from a lens that can block
         it is recorded as unchecked, which keeps the review from approving; an advisory one is dropped."""
@@ -459,16 +506,16 @@ class Judge:
         # record of it can't come apart (a cancelled post that still reached GitHub would be posted twice).
         cut = await until_cutoff(self._deadline, self._tasks, finishing=self._judged)
         # A report a more urgent one replaced isn't a candidate any more: only its replacement counts.
-        unjudged = [f for f in map(self._tasks.__getitem__, cut) if self._latest.get((f.path, f.line)) is f]
+        unjudged = [f for f in map(self._tasks.__getitem__, cut) if self._latest.get((f.kind, f.path, f.line)) is f]
         if not unjudged:
             return
-        self._outcome.cut.add(self._kind)
-        # This note says where, as the review will. (The trail above it shows what each lens reported, as it
-        # does for every candidate: it is the log of the review, not its findings.)
-        if self._kind in ADVISORY_KINDS:
-            self._progress.note(f"{len(unjudged)} {self._kind} candidate(s) not checked in time: dropped")
-            return
         for finding in unjudged:
+            self._outcome.cut.add(finding.kind)
+        advisory_only = [f for f in unjudged if f.kind in ADVISORY_KINDS]
+        blocking_cut = [f for f in unjudged if f.kind not in ADVISORY_KINDS]
+        if advisory_only:
+            self._progress.note(f"{len(advisory_only)} {self._kind} candidate(s) not checked in time: dropped")
+        for finding in blocking_cut:
             self._progress.note(f"not checked in time: {finding.path}:{finding.line}")
             self._outcome.unverified.append((finding, OUT_OF_TIME))
 
@@ -478,19 +525,23 @@ class Judge:
 
     async def _verify(self, reported: Finding) -> None:
         finding = reported
+        key = (finding.kind, finding.path, finding.line)
+        checker = self._verifiers[cast(BlockingKind, finding.kind)] if self._verifiers is not None else self._verifier
+        label = f"{finding.kind} verifier" if self._verifiers is not None else self._label
+        check_kind = cast(AgentKind, finding.kind)
         async with self._slots:
             try:
-                watch = self._progress.watch(f"{self._label} ({finding.path}:{finding.line})")
+                watch = self._progress.watch(f"{label} ({finding.path}:{finding.line})")
                 prompt = verifier_prompt(self._pr, finding)
                 subject = json.dumps([finding.path, finding.line, normal_title(finding.title)])
-                verdict = await check_candidate(self._verifier, self._kind, subject, prompt, watch, self._sessions)
+                verdict = await check_candidate(checker, check_kind, subject, prompt, watch, self._sessions)
             except Exception as error:  # precision first: an unverifiable finding is not posted
                 logger.warning("verifying %s:%s failed: %r", finding.path, finding.line, error)
-                if self._latest.get((finding.path, finding.line)) is reported:  # not superseded meanwhile
+                if self._latest.get(key) is reported:  # not superseded meanwhile
                     self._outcome.unverified.append((finding, f"verification failed: {type(error).__name__}"))
                 return
         self._progress.note(f"{'confirmed' if verdict.confirmed else 'rejected'}: {finding.title}")
-        if self._latest.get((finding.path, finding.line)) is not reported:
+        if self._latest.get(key) is not reported:
             return  # a more urgent report for this line superseded it while it was being verified
         self._judged.mark()
         if not verdict.confirmed:
@@ -499,7 +550,15 @@ class Judge:
         # The verifier read the code too: its corrections win.
         corrections = {"priority": verdict.priority, "explanation": verdict.explanation}
         finding = finding.model_copy(update={k: v for k, v in corrections.items() if v is not None})
-        for confirmed in (self._outcome.inline, self._outcome.general):  # an earlier, less urgent report
+        # Dedupe against the same line from either correctness or security, keeping the more urgent one.
+        for confirmed in (self._outcome.inline, self._outcome.general):
+            if (same := next((f for f in confirmed if same_defect(f, finding)), None)) is not None:
+                if finding.priority < same.priority:
+                    confirmed.remove(same)
+                    self._outcome.merged.append(same)
+                else:
+                    self._outcome.merged.append(finding)
+                    return
             confirmed[:] = [
                 f for f in confirmed if (f.kind, f.path, f.line) != (finding.kind, finding.path, finding.line)
             ]
@@ -507,13 +566,27 @@ class Judge:
             await self._publish(finding)
 
 
-LensRun = Callable[[list[FunctionToolset[None]], Callable[[list[ModelMessage]], None]], Awaitable[Ran[LensReport]]]
+class _FindingsReport(Protocol):
+    @property
+    def findings(self) -> Sequence[Finding]: ...
+
+
+class _PrimaryReport(_FindingsReport, Protocol):
+    @property
+    def overall_correct(self) -> bool: ...
+    @property
+    def reviewed(self) -> list[str]: ...
+
+
+type LensRun[R: _FindingsReport] = Callable[
+    [list[FunctionToolset[None]], Callable[[list[ModelMessage]], None]], Awaitable[Ran[R]]
+]
 """Starts a lens run with these extra toolsets, and what to call with its history if it resumes after a restart."""
 
 
-async def _run_judged(
-    judge: Judge, run: LensRun, *, label: str, deadline: Deadline | None = None, report_as_you_go: bool = True
-) -> Ran[LensReport] | None:
+async def _run_judged[R: _FindingsReport](
+    judge: Judge, run: LensRun[R], *, label: str, deadline: Deadline | None = None, report_as_you_go: bool = True
+) -> Ran[R] | None:
     """Run a lens (with `report_finding` if it reports as it goes), then judge its final report; no verification
     outlives a failure.
 
@@ -592,11 +665,16 @@ async def review_lens(
     return outcome
 
 
-async def review(
+async def _review_primary[R: _PrimaryReport](
     pr: PullRequestText,
-    lens: Agent[None, LensReport],
+    finder: Agent[None, R],
     verifier: CheckAgent[Verification],
     *,
+    role: str,
+    label: str,
+    phase: str,
+    instructions: str,
+    verifiers: Mapping[BlockingKind, CheckAgent[Verification]] | None = None,
     continuation: Continuation | None = None,
     sessions: RoleSessions | None = None,
     lens_capabilities: Sequence[AbstractCapability[None]] = (),
@@ -617,23 +695,31 @@ async def review(
         history = continuation.history
         prompt = continuation_prompt(pr, continuation) + "\n\n" + prompt
     else:
-        history = await sessions.history("correctness", lens) if sessions else None
-    progress.set_phase("Continuing the last review" if continuation or history else "Reviewing the change")
+        history = await sessions.history(role, finder) if sessions else None
+    progress.set_phase("Continuing the last review" if continuation or history else phase)
     judge = Judge(
-        pr, verifier, progress, outcome, label="verifier", publish=publish, sessions=sessions, deadline=deadline
+        pr,
+        verifier,
+        progress,
+        outcome,
+        verifiers=verifiers,
+        label="verifier",
+        publish=publish,
+        sessions=sessions,
+        deadline=deadline,
     )
     lens_run = await _run_judged(
         judge,
         lambda toolsets, replay: run_role(
             sessions,
-            "correctness",
-            lens,
-            lambda messages, resuming, recorders: lens.run(
+            role,
+            finder,
+            lambda messages, resuming, recorders: finder.run(
                 None if resuming else finder_prompt(prompt, messages),
-                instructions=LENS_RULES,
+                instructions=instructions,
                 toolsets=toolsets,
                 message_history=messages,
-                capabilities=[*recorders, *lens_capabilities, progress.watch("reviewer")],
+                capabilities=[*recorders, *lens_capabilities, progress.watch(label)],
                 conversation_id=conversation,
                 # The history names the last review's checkout; this review has a new one (the new head).
                 workspace="new" if continuation else current_workspace(messages),
@@ -642,18 +728,19 @@ async def review(
             history=history,
             on_resume=replay,
         ),
-        label="reviewer",
+        label=label,
         deadline=deadline,
     )
     if lens_run is None:
-        logger.warning("review: the lens was cut off before its report; %d posted", len(outcome.posted))
+        logger.warning("%s: cut off before its report; %d posted", role, len(outcome.posted))
         return outcome
     report, usage = lens_run.output, lens_run.usage
     outcome.overall_correct, outcome.reviewed = report.overall_correct, report.reviewed
     compacted = compaction_stats(lens_run.all_messages())
     logger.info(
-        "review: lens made %d requests and %d tool calls (compaction cleared %d, deduplicated %d results); "
+        "%s: finder made %d requests and %d tool calls (compaction cleared %d, deduplicated %d results); "
         "%d found, %d inline, %d general, %d rejected, %d unverified, %d low-confidence",
+        role,
         usage.requests,
         usage.tool_calls,
         compacted["cleared"],
@@ -664,5 +751,196 @@ async def review(
         len(outcome.rejected),
         len(outcome.unverified),
         len(outcome.low_confidence),
+    )
+    return outcome
+
+
+async def review(
+    pr: PullRequestText,
+    lens: Agent[None, LensReport],
+    verifier: CheckAgent[Verification],
+    *,
+    continuation: Continuation | None = None,
+    sessions: RoleSessions | None = None,
+    lens_capabilities: Sequence[AbstractCapability[None]] = (),
+    conversation: str | None = None,
+    block_at: int = BLOCK_AT_PRIORITY,
+    checked: Sequence[Finding] = (),
+    progress: Progress | None = None,
+    publish: Publish | None = None,
+    deadline: Deadline | None = None,
+) -> Outcome:
+    return await _review_primary(
+        pr,
+        lens,
+        verifier,
+        role="correctness",
+        label="reviewer",
+        phase="Reviewing the change",
+        instructions=LENS_RULES,
+        continuation=continuation,
+        sessions=sessions,
+        lens_capabilities=lens_capabilities,
+        conversation=conversation,
+        block_at=block_at,
+        checked=checked,
+        progress=progress,
+        publish=publish,
+        deadline=deadline,
+    )
+
+
+async def review_blocking(
+    pr: PullRequestText,
+    finder: Agent[None, BlockingReport],
+    verifiers: Mapping[BlockingKind, CheckAgent[Verification]],
+    *,
+    instructions: str | None = None,
+    continuation: Continuation | None = None,
+    sessions: RoleSessions | None = None,
+    lens_capabilities: Sequence[AbstractCapability[None]] = (),
+    conversation: str | None = None,
+    block_at: int = BLOCK_AT_PRIORITY,
+    checked: Sequence[Finding] = (),
+    progress: Progress | None = None,
+    publish: Publish | None = None,
+    deadline: Deadline | None = None,
+) -> Outcome:
+    """Focused blocking agent: finds correctness and security defects in one repo pass, routing each
+    finding to its own independent verifier (`correctness.verifier` or `security.verifier`)."""
+    combined = "\n\n".join(part for part in (instructions, LENS_RULES) if part)
+    return await _review_primary(
+        pr,
+        finder,
+        verifiers["correctness"],
+        role="blocking",
+        label="blocking",
+        phase="Reviewing correctness & security",
+        instructions=combined,
+        verifiers=verifiers,
+        continuation=continuation,
+        sessions=sessions,
+        lens_capabilities=lens_capabilities,
+        conversation=conversation,
+        block_at=block_at,
+        checked=checked,
+        progress=progress,
+        publish=publish,
+        deadline=deadline,
+    )
+
+
+async def review_advisory(
+    pr: PullRequestText,
+    finder: Agent[None, AdvisoryReport],
+    *,
+    kinds: Sequence[AdvisoryKind],
+    verifiers: Mapping[AdvisoryKind, CheckAgent[Verification]],
+    simplify_checker: CheckAgent[SimplifyVerdict] | None,
+    root: Path,
+    progress: Progress,
+    block_at: int = BLOCK_AT_PRIORITY,
+    max_posted: int = 5,
+    publish: Publish | None = None,
+    capabilities: Sequence[AbstractCapability[None]] = (),
+    sessions: RoleSessions | None = None,
+    deadline: Deadline | None = None,
+) -> Outcome:
+    """Focused advisory agent: finds enabled DRY/docs/tests and one-click simplifications in one repo pass,
+    then verifies each category with its own independent checker and cap."""
+    from autoreviewer.review.simplify import verify_suggestions
+
+    outcome = Outcome(block_at=block_at)
+    run = await before_cutoff(
+        deadline,
+        lambda: run_role(
+            sessions,
+            "advisory",
+            finder,
+            lambda messages, resuming, recorders: finder.run(
+                None if resuming else finder_prompt(lens_prompt(pr), messages),
+                instructions=FOCUS,
+                message_history=messages,
+                workspace=current_workspace(messages),
+                capabilities=[*recorders, *capabilities, progress.watch("advisory")],
+                usage_limits=LENS_LIMITS,
+            ),
+        ),
+    )
+    if run is None:
+        if deadline is not None:
+            deadline.wrapped_up.add("advisory")
+        logger.warning("advisory: cut off before its report")
+        return outcome
+
+    report = run.output
+    judges: list[tuple[AdvisoryKind, Judge, Outcome, list[Finding]]] = []
+    for kind in kinds:
+        candidates: list[Finding] = [f for f in report.findings if f.kind == kind]
+        if candidates:
+            sub = Outcome(block_at=block_at)
+            judges.append(
+                (
+                    kind,
+                    Judge(
+                        pr,
+                        verifiers[kind],
+                        progress,
+                        sub,
+                        kind=kind,
+                        label=f"{kind} verifier",
+                        publish=publish,
+                        limit=max_posted,
+                        sessions=sessions,
+                        deadline=deadline,
+                    ),
+                    sub,
+                    candidates,
+                )
+            )
+
+    allowed = {change.path for change in pr.reviewable}
+
+    async def _finish_kind(judge: Judge, sub: Outcome, candidates: list[Finding]) -> Outcome:
+        try:
+            await judge.finish(candidates)
+        except BaseException:
+            judge.cancel()
+            raise
+        return sub
+
+    async def _run_simplify() -> list[Finding]:
+        if simplify_checker is None or not report.suggestions:
+            return []
+        try:
+            ran = await verify_suggestions(
+                report.suggestions,
+                pr,
+                simplify_checker,
+                root,
+                progress,
+                allowed=allowed,
+                sessions=sessions,
+                publish=publish,
+                deadline=deadline,
+            )
+            return ran.posted
+        except Exception:
+            logger.warning("advisory simplifications failed; posting none", exc_info=True)
+            return []
+
+    async with asyncio.TaskGroup() as group:
+        kind_tasks = [group.create_task(_finish_kind(judge, sub, candidates)) for _, judge, sub, candidates in judges]
+        simplify_task = group.create_task(_run_simplify())
+    for task in kind_tasks:
+        outcome.absorb(task.result())
+    simplify_run = simplify_task.result()
+    for suggestion in simplify_run:
+        place(outcome, suggestion, pr.patches.get(suggestion.path, ""))
+    logger.info(
+        "advisory: %d requests, %d finding(s), %d simplification(s)",
+        run.usage.requests,
+        sum(f.kind != "simplify" for f in outcome.posted),
+        len(simplify_run),
     )
     return outcome

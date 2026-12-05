@@ -13,7 +13,7 @@ import contextlib
 import logging
 import tempfile
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -44,11 +44,23 @@ from autoreviewer.review.pipeline import (
     PullRequestText,
     place,
     review,
+    review_advisory,
+    review_blocking,
     review_lens,
 )
 from autoreviewer.review.posting import Publisher, post_review, published_event, settle_fixed
 from autoreviewer.review.progress import Progress
-from autoreviewer.review.schemas import ADVISORY_KINDS, LensKind, LensReport, Verification
+from autoreviewer.review.schemas import (
+    ADVISORY_KINDS,
+    AdvisoryKind,
+    AdvisoryReport,
+    BlockingKind,
+    BlockingReport,
+    LensKind,
+    LensReport,
+    SimplifyVerdict,
+    Verification,
+)
 from autoreviewer.review.sessions import RoleSessions
 from autoreviewer.review.simplify import SimplifierFactory, suggest
 from autoreviewer.review.workspace import RepoSource, Workspace, read_changes, read_changes_since_previous
@@ -62,6 +74,32 @@ PROGRESS_INTERVAL_S = 30.0
 """How often a running review updates its check run, at most (GitHub rate-limits App writes)."""
 
 AgentFactory = Callable[[Workspace], tuple[Agent[None, LensReport], CheckAgent[Verification]]]
+
+
+@dataclass(frozen=True)
+class BlockingReview:
+    """Focused blocking agent (correctness + security) paired with per-kind independent verifiers."""
+
+    finder: Agent[None, BlockingReport]
+    verifiers: Mapping[BlockingKind, CheckAgent[Verification]]
+    instructions: Callable[[Sequence[str]], str] | None = None
+
+
+BlockingFactory = Callable[[Workspace], BlockingReview]
+
+
+@dataclass(frozen=True)
+class AdvisoryReview:
+    """Focused advisory agent (DRY/docs/tests/simplify) paired with per-kind independent verifiers."""
+
+    finder: Agent[None, AdvisoryReport]
+    kinds: tuple[AdvisoryKind, ...]
+    verifiers: Mapping[AdvisoryKind, CheckAgent[Verification]]
+    simplify_checker: CheckAgent[SimplifyVerdict] | None = None
+    max_posted: int = 5
+
+
+AdvisoryFactory = Callable[[Workspace], AdvisoryReview]
 
 
 @dataclass(frozen=True)
@@ -109,17 +147,30 @@ async def _run_lens(
     )
 
 
-async def _survive(kind: str, block_at: int, run: Awaitable[Outcome], paths: Iterable[str]) -> Outcome:
+async def _survive(kind: str, block_at: int, run: Awaitable[Outcome], paths: Sequence[str]) -> Outcome:
     """The lens's outcome; if it fails (a model error after the client's retries, say), an empty one naming it,
     and the other lenses carry on. An advisory lens costs only its advice; a lens that can block leaves the
     review cut short, which never approves, so nothing fails open. Cancellation isn't caught: a superseded
     review still stops. A lens that finishes covers its kind over `paths`, the files it reviewed."""
+    return await _survive_many((kind,), block_at, run, paths, label=kind, noun="lens")
+
+
+async def _survive_many(
+    kinds: Sequence[str],
+    block_at: int,
+    run: Awaitable[Outcome],
+    paths: Sequence[str],
+    *,
+    label: str | None = None,
+    noun: str = "agent",
+) -> Outcome:
+    """Like `_survive`, for a focused agent covering multiple kinds at once."""
     try:
         outcome = await run
     except Exception:
-        logger.warning("the %s lens failed; the review goes on without it", kind, exc_info=True)
-        return Outcome(block_at=block_at, failed={kind})
-    outcome.covered |= {(kind, path) for path in paths}
+        logger.warning("the %s %s failed; the review goes on without it", label or "/".join(kinds), noun, exc_info=True)
+        return Outcome(block_at=block_at, failed=set(kinds))
+    outcome.covered |= {(kind, path) for kind in kinds for path in paths}
     return outcome
 
 
@@ -143,6 +194,11 @@ class ReviewDeps:
     """Where each PR's lens conversation is kept, so a new commit continues the last review."""
     session_namespace: str = "primary"
     select_correctness: Callable[[], tuple[AgentFactory, str]] | None = None
+    blocking: BlockingFactory | None = None
+    """Focused blocking agent (correctness + security in one pass); overrides `agents` when set."""
+    select_blocking: Callable[[], tuple[BlockingFactory, str]] | None = None
+    advisory: AdvisoryFactory | None = None
+    """Focused advisory agent (DRY + docs + tests + simplify in one pass)."""
     lens_version: str = ""
     """Fingerprint of the lens prompt and model (see agents.lens_version)."""
     block_at: int = BLOCK_AT_PRIORITY
@@ -357,6 +413,8 @@ async def review_change(
     progress: Progress | None = None,
     simplifier: SimplifierFactory | None = None,
     lenses: Sequence[Lens] = (),
+    blocking: BlockingFactory | None = None,
+    advisory: AdvisoryFactory | None = None,
     publish: Publish | None = None,
     deadline: Deadline | None = None,
     attempt: str | None = None,
@@ -432,38 +490,100 @@ async def review_change(
         except LintError:  # a broken linter costs the lint checks, never the review
             logger.exception("%s at %s: lint checks skipped", conversation, head_sha[:7])
             linted, lint_ran, unchecked = [], False, set()
-        lens, verifier = agents(workspace)
         pr = PullRequestText(state.title, state.body, selection.reviewable, selection.skipped, patches)
         progress = progress or Progress()
         # Continuing: only files changed since the last review, so each push doesn't repeat suggestions.
         scope = {change.path for change in continuation.changed_since} if continuation else None
-        # Each lens survives the others' failures (_survive): one model error costs that lens, not the review.
+        adv_target = pr if scope is None else _only(pr, scope)
+        advisory_spec = advisory(workspace) if advisory is not None and adv_target.reviewable else None
+        # Each agent survives the others' failures: one model error costs that pass, not the review.
         async with asyncio.TaskGroup() as lenses_group:
-            correctness = lenses_group.create_task(
-                _survive(
-                    "correctness",
-                    block_at,
-                    review(
-                        pr,
-                        lens,
-                        verifier,
-                        continuation=continuation,
-                        sessions=sessions,
-                        lens_capabilities=[
-                            *([persistence] if persistence else ()),
-                            *([deadline.watch("reviewer")] if deadline else ()),
-                        ],
-                        conversation=conversation,
-                        block_at=block_at,
-                        checked=linted,
-                        progress=progress,
-                        publish=publish,
-                        deadline=deadline,
-                    ),
-                    # Continuing, it covers only what it re-read: the files changed since its last review.
-                    [change.path for change in (pr if scope is None else _only(pr, scope)).reviewable],
+            if blocking is not None:
+                blocking_spec = blocking(workspace)
+                blocking_instr = (
+                    blocking_spec.instructions([change.path for change in pr.reviewable])
+                    if blocking_spec.instructions
+                    else None
                 )
-            )
+                primary = lenses_group.create_task(
+                    _survive_many(
+                        ("correctness", "security"),
+                        block_at,
+                        review_blocking(
+                            pr,
+                            blocking_spec.finder,
+                            blocking_spec.verifiers,
+                            instructions=blocking_instr,
+                            continuation=continuation,
+                            sessions=sessions,
+                            lens_capabilities=[
+                                *([persistence] if persistence else ()),
+                                *([deadline.watch("blocking")] if deadline else ()),
+                            ],
+                            conversation=conversation,
+                            block_at=block_at,
+                            checked=linted,
+                            progress=progress,
+                            publish=publish,
+                            deadline=deadline,
+                        ),
+                        # Continuing, it covers only what it re-read: the files changed since its last review.
+                        [change.path for change in (pr if scope is None else _only(pr, scope)).reviewable],
+                        label="blocking",
+                    )
+                )
+            else:
+                lens, verifier = agents(workspace)
+                primary = lenses_group.create_task(
+                    _survive(
+                        "correctness",
+                        block_at,
+                        review(
+                            pr,
+                            lens,
+                            verifier,
+                            continuation=continuation,
+                            sessions=sessions,
+                            lens_capabilities=[
+                                *([persistence] if persistence else ()),
+                                *([deadline.watch("reviewer")] if deadline else ()),
+                            ],
+                            conversation=conversation,
+                            block_at=block_at,
+                            checked=linted,
+                            progress=progress,
+                            publish=publish,
+                            deadline=deadline,
+                        ),
+                        # Continuing, it covers only what it re-read: the files changed since its last review.
+                        [change.path for change in (pr if scope is None else _only(pr, scope)).reviewable],
+                    )
+                )
+            advisory_task = None
+            if advisory_spec is not None:
+                advisory_task = lenses_group.create_task(
+                    _survive_many(
+                        advisory_spec.kinds,
+                        block_at,
+                        review_advisory(
+                            adv_target,
+                            advisory_spec.finder,
+                            kinds=advisory_spec.kinds,
+                            verifiers=advisory_spec.verifiers,
+                            simplify_checker=advisory_spec.simplify_checker,
+                            root=workspace.root,
+                            progress=progress,
+                            block_at=block_at,
+                            max_posted=advisory_spec.max_posted,
+                            publish=publish,
+                            capabilities=[deadline.watch("advisory")] if deadline else (),
+                            sessions=sessions,
+                            deadline=deadline,
+                        ),
+                        [change.path for change in adv_target.reviewable],
+                        label="advisory",
+                    )
+                )
             extra = []
             for spec in lenses:
                 target = pr if spec.whole_pr or scope is None else _only(pr, scope)
@@ -495,8 +615,8 @@ async def review_change(
                         deadline=deadline,
                     )
                 )
-        outcome = correctness.result()
-        # The lint findings reach the outcome through the correctness lens (`checked`): without it, they're lost.
+        outcome = primary.result()
+        # The lint findings reach the outcome through the primary lens (`checked`): without it, they're lost.
         if lint_ran and "correctness" not in outcome.failed and len(linted) < MAX_LINT_FINDINGS:
             outcome.covered |= {
                 (kind, change.path)
@@ -504,6 +624,8 @@ async def review_change(
                 for change in pr.reviewable
                 if not (kind == "lint" and change.path in unchecked)  # its unused imports weren't checked
             }
+        if advisory_task is not None:
+            outcome.absorb(advisory_task.result())
         for task in extra:
             outcome.absorb(task.result())
         suggestions = simplify_task.result() if simplify_task is not None else []
@@ -513,21 +635,34 @@ async def review_change(
     logger.info(
         "%s at %s: %s", conversation, head_sha[:7], "continued the last review" if continuation else "fresh review"
     )
-    blocking_lenses = {"reviewer", *(spec.kind for spec in lenses if spec.kind not in ADVISORY_KINDS)}
+    blocking_lenses = {
+        "blocking" if blocking is not None else "reviewer",
+        *(spec.kind for spec in lenses if spec.kind not in ADVISORY_KINDS),
+    }
     timed_out = deadline is not None and bool(deadline.wrapped_up & blocking_lenses)
     # A lens that can block and didn't finish, or whose candidates weren't all judged, never approves.
     outcome.cut_short = timed_out or bool(outcome.failed_blocking) or bool(outcome.cut - ADVISORY_KINDS)
     if deadline is not None:
-        outcome.uncover("correctness" if label == "reviewer" else label for label in deadline.wrapped_up)
+        spread: dict[str, tuple[str, ...]] = {"reviewer": ("correctness",), "blocking": ("correctness", "security")}
+        if advisory_spec is not None:
+            spread["advisory"] = advisory_spec.kinds
+        uncovered = [kind for label in deadline.wrapped_up for kind in spread.get(label, (label,))]
+        outcome.uncover(uncovered)
     # A candidate dropped unjudged leaves no trace in `reported`, so its kind can't call anything "fixed".
     outcome.uncover(outcome.cut)
     # A capped lens verifies only its best candidates and drops the rest: at its cap, it may have dropped one.
-    caps = {"correctness": MAX_FINDINGS, **{spec.kind: spec.max_posted for spec in lenses}}
+    caps: dict[str, int] = {"correctness": MAX_FINDINGS, **{spec.kind: spec.max_posted for spec in lenses}}
+    if blocking is not None:
+        caps["security"] = MAX_FINDINGS
+    if advisory_spec is not None:
+        for kind in advisory_spec.kinds:
+            caps[kind] = advisory_spec.max_posted
     outcome.uncover(kind for kind, cap in caps.items() if sum(f.kind == kind for f in outcome.reported) >= cap)
     # A review cut short isn't continued from: files it never read wouldn't count as "changed since".
     remember = None
     if memory is not None and not outcome.cut_short:
-        remember = _prior_review(run_id, head_sha, base, lens_version, outcome)
+        remember_kinds = frozenset({"correctness", "security"}) if blocking is not None else frozenset({"correctness"})
+        remember = _prior_review(run_id, head_sha, base, lens_version, outcome, kinds=remember_kinds)
     return Reviewed(outcome, remember, sessions)
 
 
@@ -554,26 +689,34 @@ async def _resumable(
     return prior
 
 
-def _prior_review(run_id: str, head_sha: str, base: str, version: str, outcome: Outcome) -> PriorReview:
+def _prior_review(
+    run_id: str,
+    head_sha: str,
+    base: str,
+    version: str,
+    outcome: Outcome,
+    *,
+    kinds: frozenset[str] = frozenset({"correctness"}),
+) -> PriorReview:
     return PriorReview(
         run_id=run_id,
         head_sha=head_sha,
         base_sha=base,
         version=version,
-        # Only what the lens said: linter findings are recomputed every review, and aren't its to re-check.
+        # Only what the primary finder said: linter findings are recomputed every review.
         findings=[
             {"path": f.path, "line": f.line, "title": f"[P{f.priority}] {f.title}"}
             for f in outcome.posted
-            if f.kind == "correctness"
+            if f.kind in kinds
         ],
         dropped=[
             {"path": f.path, "line": f.line, "title": f.title, "reason": reason}
             for f, reason in outcome.rejected
-            if f.kind == "correctness"
+            if f.kind in kinds
         ],
         # Never as "dropped": a verifier failure is no verdict, and the next review must look again.
         unverified=[
-            {"path": f.path, "line": f.line, "title": f.title} for f, _ in outcome.unverified if f.kind == "correctness"
+            {"path": f.path, "line": f.line, "title": f.title} for f, _ in outcome.unverified if f.kind in kinds
         ],
     )
 
@@ -590,7 +733,11 @@ async def _review(
     if check_id is not None and (published := await _published_result(deps, pull, check_id)) is not None:
         return published  # crashed after posting: never run models or post findings for this attempt again
     state = await _current(deps, repo, pull)
-    agents, version = deps.select_correctness() if deps.select_correctness else (deps.agents, deps.lens_version)
+    blocking, agents, version = deps.blocking, deps.agents, deps.lens_version
+    if deps.select_blocking is not None:
+        blocking, version = deps.select_blocking()
+    elif deps.blocking is None and deps.select_correctness is not None:
+        agents, version = deps.select_correctness()
     conversation = conversation_id(repo, pull.number)
     publisher = Publisher(
         deps.github,
@@ -622,6 +769,8 @@ async def _review(
                 progress=progress,
                 simplifier=deps.simplifier,
                 lenses=deps.lenses,
+                blocking=blocking,
+                advisory=deps.advisory,
                 publish=publisher,
                 deadline=deadline,
                 attempt=attempt,
