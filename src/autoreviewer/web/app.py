@@ -34,7 +34,6 @@ if TYPE_CHECKING:
     )
     from autoreviewer.review.schemas import (
         AdvisoryKind,
-        BlockingKind,
         LensKind,
         LensReport,
         SimplifyVerdict,
@@ -250,8 +249,20 @@ def lens_agents(plan: ModelPlan, kind: LensKind) -> AgentFactory:
     )
 
 
+def _pooled_checker(
+    pool: ModelPool, model_name: str, workspace: Workspace, kind: Literal["correctness"] | LensKind
+) -> Callable[[], Agent[None, Verification]]:
+    from autoreviewer.review.agents import checker_agent
+
+    def check() -> Agent[None, Verification]:
+        verifier, compact = pool.check(model_name)
+        return checker_agent(kind, verifier, workspace, compact_at=compact)
+
+    return check
+
+
 def pooled_lens(pool: ModelPool, kind: Literal["correctness"] | LensKind, pinned: Choice | None = None) -> AgentFactory:
-    from autoreviewer.review.agents import checker_agent, correctness_agent, extra_finder
+    from autoreviewer.review.agents import correctness_agent, extra_finder
 
     def agents(workspace: Workspace) -> tuple[Agent[None, LensReport], Callable[[], Agent[None, Verification]]]:
         model, target = pinned or pool.choose()
@@ -260,12 +271,7 @@ def pooled_lens(pool: ModelPool, kind: Literal["correctness"] | LensKind, pinned
             if kind == "correctness"
             else extra_finder(kind, model, workspace, compact_at=target)
         )
-
-        def check() -> Agent[None, Verification]:
-            verifier, compact = pool.check(model.model_name)
-            return checker_agent(kind, verifier, workspace, compact_at=compact)
-
-        return finder, check
+        return finder, _pooled_checker(pool, model.model_name, workspace, kind)
 
     return agents
 
@@ -303,17 +309,12 @@ def blocking_agents(plan: ModelPlan, pinned: Choice | None = None) -> BlockingFa
 
         def pooled(workspace: Workspace) -> BlockingReview:
             model, target = pinned or plan.overflow_finder or pool.choose()
-
-            def checker_for(kind: BlockingKind) -> Callable[[], Agent[None, Verification]]:
-                def check() -> Agent[None, Verification]:
-                    verifier, compact = pool.check(model.model_name)
-                    return checker_agent(kind, verifier, workspace, compact_at=compact)
-
-                return check
-
             return BlockingReview(
                 finder=blocking_agent(model, workspace, compact_at=target),
-                verifiers={"correctness": checker_for("correctness"), "security": checker_for("security")},
+                verifiers={
+                    "correctness": _pooled_checker(pool, model.model_name, workspace, "correctness"),
+                    "security": _pooled_checker(pool, model.model_name, workspace, "security"),
+                },
                 instructions=security_references,
             )
 
@@ -351,13 +352,6 @@ def advisory_agents(plan: ModelPlan, kinds: tuple[AdvisoryKind, ...], *, include
         def pooled(workspace: Workspace) -> AdvisoryReview:
             model, target = plan.overflow_finder or pool.choose()
 
-            def checker_for(kind: AdvisoryKind) -> Callable[[], Agent[None, Verification]]:
-                def check() -> Agent[None, Verification]:
-                    verifier, compact = pool.check(model.model_name)
-                    return checker_agent(kind, verifier, workspace, compact_at=compact)
-
-                return check
-
             def simplify_check() -> Agent[None, SimplifyVerdict]:
                 verifier, compact = pool.check(model.model_name)
                 return simplify_checker_agent(verifier, workspace, compact_at=compact)
@@ -367,7 +361,7 @@ def advisory_agents(plan: ModelPlan, kinds: tuple[AdvisoryKind, ...], *, include
                     model, workspace, kinds=kinds, include_simplify=include_simplify, compact_at=target
                 ),
                 kinds=kinds,
-                verifiers={kind: checker_for(kind) for kind in kinds},
+                verifiers={kind: _pooled_checker(pool, model.model_name, workspace, kind) for kind in kinds},
                 simplify_checker=simplify_check if include_simplify else None,
                 max_posted=MAX_ADVISORY_POSTED,
             )
@@ -426,11 +420,8 @@ def build_review_agents(
     advisory = (
         advisory_agents(plan, adv_kinds, include_simplify=settings.simplify) if adv_kinds or settings.simplify else None
     )
-    version = (
-        blocking_version(settings.models["correctness"], settings.reasoning.get("correctness"))
-        if blocking is not None
-        else lens_version(settings.models["correctness"], settings.reasoning.get("correctness"))
-    )
+    version_fn = blocking_version if blocking is not None else lens_version
+    version = version_fn(settings.models["correctness"], settings.reasoning.get("correctness"))
     return corr, blocking, advisory, (), None, version
 
 
@@ -476,17 +467,36 @@ def simplifier_agents(plan: ModelPlan) -> SimplifierFactory:
     )
 
 
+def _focused_pair(settings: Settings, finder_role: AgentKind, kind: AgentKind) -> tuple[str, str]:
+    """(finder, verifier) model names actually used for `kind` in focused mode (matching `_independent_verifier`)."""
+    finder = settings.models[finder_role]
+    checker = settings.models[verifier_role(kind)]
+    if checker == finder:
+        checker = settings.models[verifier_role(finder_role)]
+    return finder, checker
+
+
 def models_note(settings: Settings) -> str:
     """The review footer's "correctness and security by `a`, verified by `b`", one clause per pair of models."""
     if settings.prism and settings.prism.pool:
         return _pool_note(settings.prism)
-    enabled: list[tuple[AgentKind, str]] = [
-        ("correctness", "correctness"),
-        *((kind, LENS_NAMES[kind]) for kind in enabled_lenses(settings)),
-    ]
     groups: dict[tuple[str, str], list[str]] = {}
-    for kind, name in enabled:
-        groups.setdefault((settings.models[kind], settings.models[verifier_role(kind)]), []).append(name)
+    if settings.focused_agents:
+        adv_kinds = enabled_advisory_kinds(settings)
+        pairs: list[tuple[str, tuple[str, str]]] = [
+            ("correctness", (settings.models["correctness"], settings.models[verifier_role("correctness")])),
+            *([("security", _focused_pair(settings, "correctness", "security"))] if settings.security else []),
+            *((LENS_NAMES[kind], _focused_pair(settings, adv_kinds[0], kind)) for kind in adv_kinds),
+        ]
+        for name, pair in pairs:
+            groups.setdefault(pair, []).append(name)
+    else:
+        enabled: list[tuple[AgentKind, str]] = [
+            ("correctness", "correctness"),
+            *((kind, LENS_NAMES[kind]) for kind in enabled_lenses(settings)),
+        ]
+        for kind, name in enabled:
+            groups.setdefault((settings.models[kind], settings.models[verifier_role(kind)]), []).append(name)
     return "; ".join(
         f"{_and(names)} by `{finder}`, verified by `{checker}`" for (finder, checker), names in groups.items()
     )

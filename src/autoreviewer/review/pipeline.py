@@ -12,7 +12,7 @@ import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from pydantic_ai import Agent, Tool
 from pydantic_ai.capabilities import AbstractCapability
@@ -55,6 +55,8 @@ BLOCK_AT_PRIORITY = 1
 """Confirmed findings at this priority or more urgent (P0, P1) block the merge; the rest are advisory."""
 OUT_OF_TIME = "ran out of time"
 """Why a candidate is unverified when the deadline cut its verification off (Outcome.unchecked)."""
+OVER_CAP = "over finding limit"
+"""Why a blocking candidate is unverified when its kind hit the per-kind verification cap (Outcome.over_cap)."""
 MAX_DESCRIPTION_CHARS = 4000
 MAX_LISTED_FILES = 300
 VERIFY_CONCURRENCY = 3
@@ -158,6 +160,10 @@ class Outcome:
             return f"the {' and '.join(failed)} review failed"
         if unchecked := self.unchecked:
             return f"the review ran out of time before checking {len(unchecked)} candidate finding(s)"
+        if over_cap := self.over_cap:
+            return (
+                f"the review hit its {MAX_FINDINGS}-finding limit with {len(over_cap)} candidate finding(s) unchecked"
+            )
         return "the review hit its time limit before covering the whole change"
 
     @property
@@ -167,9 +173,14 @@ class Outcome:
         return [finding for finding, why in self.unverified if why == OUT_OF_TIME]
 
     @property
+    def over_cap(self) -> list[Finding]:
+        """Blocking candidates refused because their kind already reached the per-kind verification limit."""
+        return [finding for finding, why in self.unverified if why == OVER_CAP]
+
+    @property
     def verifier_failed(self) -> list[tuple[Finding, str]]:
         """The rest of `unverified`: candidates whose verifier raised, each with why."""
-        return [(finding, why) for finding, why in self.unverified if why != OUT_OF_TIME]
+        return [(finding, why) for finding, why in self.unverified if why not in (OUT_OF_TIME, OVER_CAP)]
 
     @property
     def reported(self) -> list[Finding]:
@@ -293,12 +304,12 @@ def same_defect(a: Finding, b: Finding) -> bool:
 def _dedupe(findings: Sequence[Finding]) -> list[Finding]:
     seen: set[tuple[str, str, int]] = set()
     unique: list[Finding] = []
-    # Most urgent, then most confident, first: they win ties on a line and survive the cap.
+    # Most urgent, then most confident, first: they win ties on a line and survive the per-kind cap.
     for finding in sorted(findings, key=lambda f: (f.priority, -f.confidence)):
         if (key := (finding.kind, finding.path, finding.line)) not in seen:
             seen.add(key)
             unique.append(finding)
-    return unique[:MAX_FINDINGS]
+    return unique
 
 
 def place(outcome: Outcome, finding: Finding, patch: str) -> bool:
@@ -444,7 +455,8 @@ class Judge:
 
     def submit(self, finding: Finding) -> str:
         """Start verifying `finding`, unless it's out of scope, a hunch, or not more urgent than what was
-        already reported for its line (a strictly more urgent report replaces the earlier one)."""
+        already reported for its kind on that line (a strictly more urgent report of the same kind replaces
+        the earlier one)."""
         if self._verifiers is None:
             finding = finding.model_copy(update={"kind": self._kind})
         elif finding.kind not in self._verifiers:
@@ -459,8 +471,11 @@ class Judge:
         if finding.confidence < MIN_CONFIDENCE:
             self._record(self._outcome.low_confidence, key, finding)
             return "Below the confidence needed to verify it: not reported."
-        if current is None and len(self._latest) >= self._limit:
-            return f"You have reported {self._limit} findings, the most that are checked: not reported."
+        if current is None and sum(1 for k, _, _ in self._latest if k == finding.kind) >= self._limit:
+            if finding.kind not in ADVISORY_KINDS:
+                self._outcome.cut.add(finding.kind)
+                self._record(self._outcome.unverified, key, (finding, OVER_CAP))
+            return f"You have reported {self._limit} {finding.kind} findings, the most that are checked: not reported."
         if current is not None:  # superseded: its verdict (if any) no longer counts
             self._outcome.unverified[:] = [
                 (f, why) for f, why in self._outcome.unverified if (f.kind, f.path, f.line) != key
@@ -551,13 +566,27 @@ class Judge:
             await self._publish(finding)
 
 
-LensRun = Callable[[list[FunctionToolset[None]], Callable[[list[ModelMessage]], None]], Awaitable[Ran[LensReport]]]
+class _FindingsReport(Protocol):
+    @property
+    def findings(self) -> Sequence[Finding]: ...
+
+
+class _PrimaryReport(_FindingsReport, Protocol):
+    @property
+    def overall_correct(self) -> bool: ...
+    @property
+    def reviewed(self) -> list[str]: ...
+
+
+type LensRun[R: _FindingsReport] = Callable[
+    [list[FunctionToolset[None]], Callable[[list[ModelMessage]], None]], Awaitable[Ran[R]]
+]
 """Starts a lens run with these extra toolsets, and what to call with its history if it resumes after a restart."""
 
 
-async def _run_judged(
-    judge: Judge, run: LensRun, *, label: str, deadline: Deadline | None = None, report_as_you_go: bool = True
-) -> Ran[LensReport] | None:
+async def _run_judged[R: _FindingsReport](
+    judge: Judge, run: LensRun[R], *, label: str, deadline: Deadline | None = None, report_as_you_go: bool = True
+) -> Ran[R] | None:
     """Run a lens (with `report_finding` if it reports as it goes), then judge its final report; no verification
     outlives a failure.
 
@@ -636,11 +665,16 @@ async def review_lens(
     return outcome
 
 
-async def review(
+async def _review_primary[R: _PrimaryReport](
     pr: PullRequestText,
-    lens: Agent[None, LensReport],
+    finder: Agent[None, R],
     verifier: CheckAgent[Verification],
     *,
+    role: str,
+    label: str,
+    phase: str,
+    instructions: str,
+    verifiers: Mapping[BlockingKind, CheckAgent[Verification]] | None = None,
     continuation: Continuation | None = None,
     sessions: RoleSessions | None = None,
     lens_capabilities: Sequence[AbstractCapability[None]] = (),
@@ -661,23 +695,31 @@ async def review(
         history = continuation.history
         prompt = continuation_prompt(pr, continuation) + "\n\n" + prompt
     else:
-        history = await sessions.history("correctness", lens) if sessions else None
-    progress.set_phase("Continuing the last review" if continuation or history else "Reviewing the change")
+        history = await sessions.history(role, finder) if sessions else None
+    progress.set_phase("Continuing the last review" if continuation or history else phase)
     judge = Judge(
-        pr, verifier, progress, outcome, label="verifier", publish=publish, sessions=sessions, deadline=deadline
+        pr,
+        verifier,
+        progress,
+        outcome,
+        verifiers=verifiers,
+        label="verifier",
+        publish=publish,
+        sessions=sessions,
+        deadline=deadline,
     )
     lens_run = await _run_judged(
         judge,
         lambda toolsets, replay: run_role(
             sessions,
-            "correctness",
-            lens,
-            lambda messages, resuming, recorders: lens.run(
+            role,
+            finder,
+            lambda messages, resuming, recorders: finder.run(
                 None if resuming else finder_prompt(prompt, messages),
-                instructions=LENS_RULES,
+                instructions=instructions,
                 toolsets=toolsets,
                 message_history=messages,
-                capabilities=[*recorders, *lens_capabilities, progress.watch("reviewer")],
+                capabilities=[*recorders, *lens_capabilities, progress.watch(label)],
                 conversation_id=conversation,
                 # The history names the last review's checkout; this review has a new one (the new head).
                 workspace="new" if continuation else current_workspace(messages),
@@ -686,18 +728,19 @@ async def review(
             history=history,
             on_resume=replay,
         ),
-        label="reviewer",
+        label=label,
         deadline=deadline,
     )
     if lens_run is None:
-        logger.warning("review: the lens was cut off before its report; %d posted", len(outcome.posted))
+        logger.warning("%s: cut off before its report; %d posted", role, len(outcome.posted))
         return outcome
     report, usage = lens_run.output, lens_run.usage
     outcome.overall_correct, outcome.reviewed = report.overall_correct, report.reviewed
     compacted = compaction_stats(lens_run.all_messages())
     logger.info(
-        "review: lens made %d requests and %d tool calls (compaction cleared %d, deduplicated %d results); "
+        "%s: finder made %d requests and %d tool calls (compaction cleared %d, deduplicated %d results); "
         "%d found, %d inline, %d general, %d rejected, %d unverified, %d low-confidence",
+        role,
         usage.requests,
         usage.tool_calls,
         compacted["cleared"],
@@ -710,6 +753,41 @@ async def review(
         len(outcome.low_confidence),
     )
     return outcome
+
+
+async def review(
+    pr: PullRequestText,
+    lens: Agent[None, LensReport],
+    verifier: CheckAgent[Verification],
+    *,
+    continuation: Continuation | None = None,
+    sessions: RoleSessions | None = None,
+    lens_capabilities: Sequence[AbstractCapability[None]] = (),
+    conversation: str | None = None,
+    block_at: int = BLOCK_AT_PRIORITY,
+    checked: Sequence[Finding] = (),
+    progress: Progress | None = None,
+    publish: Publish | None = None,
+    deadline: Deadline | None = None,
+) -> Outcome:
+    return await _review_primary(
+        pr,
+        lens,
+        verifier,
+        role="correctness",
+        label="reviewer",
+        phase="Reviewing the change",
+        instructions=LENS_RULES,
+        continuation=continuation,
+        sessions=sessions,
+        lens_capabilities=lens_capabilities,
+        conversation=conversation,
+        block_at=block_at,
+        checked=checked,
+        progress=progress,
+        publish=publish,
+        deadline=deadline,
+    )
 
 
 async def review_blocking(
@@ -730,73 +808,26 @@ async def review_blocking(
 ) -> Outcome:
     """Focused blocking agent: finds correctness and security defects in one repo pass, routing each
     finding to its own independent verifier (`correctness.verifier` or `security.verifier`)."""
-    progress = progress or Progress()
-    outcome = Outcome(block_at=block_at)
-    for finding in checked:  # deterministic linter findings: post immediately
-        if place(outcome, finding, pr.patches.get(finding.path, "")) and publish is not None:
-            await publish(finding)
-    prompt = lens_prompt(pr)
-    if continuation:
-        history = continuation.history
-        prompt = continuation_prompt(pr, continuation) + "\n\n" + prompt
-    else:
-        history = await sessions.history("blocking", finder) if sessions else None
-    progress.set_phase("Continuing the last review" if continuation or history else "Reviewing correctness & security")
-    judge = Judge(
+    combined = "\n\n".join(part for part in (instructions, LENS_RULES) if part)
+    return await _review_primary(
         pr,
+        finder,
         verifiers["correctness"],
-        progress,
-        outcome,
+        role="blocking",
+        label="blocking",
+        phase="Reviewing correctness & security",
+        instructions=combined,
         verifiers=verifiers,
-        label="verifier",
-        publish=publish,
+        continuation=continuation,
         sessions=sessions,
+        lens_capabilities=lens_capabilities,
+        conversation=conversation,
+        block_at=block_at,
+        checked=checked,
+        progress=progress,
+        publish=publish,
         deadline=deadline,
     )
-    combined = "\n\n".join(part for part in (instructions, LENS_RULES) if part)
-    try:
-        run = await before_cutoff(
-            deadline,
-            lambda: run_role(
-                sessions,
-                "blocking",
-                finder,
-                lambda messages, resuming, recorders: finder.run(
-                    None if resuming else finder_prompt(prompt, messages),
-                    instructions=combined,
-                    toolsets=[judge.toolset()],
-                    message_history=messages,
-                    capabilities=[*recorders, *lens_capabilities, progress.watch("blocking")],
-                    conversation_id=conversation,
-                    workspace="new" if continuation else current_workspace(messages),
-                    usage_limits=LENS_LIMITS,
-                ),
-                history=history,
-                on_resume=judge.replay,
-            ),
-        )
-        if run is None and deadline is not None:
-            deadline.wrapped_up.add("blocking")
-        await judge.finish(run.output.findings if run else [])
-    except BaseException:
-        judge.cancel()
-        raise
-    if run is None:
-        logger.warning("blocking: cut off before its report; %d posted", len(outcome.posted))
-        return outcome
-    report, usage = run.output, run.usage
-    outcome.overall_correct, outcome.reviewed = report.overall_correct, report.reviewed
-    compacted = compaction_stats(run.all_messages())
-    logger.info(
-        "blocking: %d requests, %d tool calls (cleared %d, superseded %d); %d found, %d posted",
-        usage.requests,
-        usage.tool_calls,
-        compacted["cleared"],
-        compacted["superseded"],
-        len(report.findings),
-        len(outcome.posted),
-    )
-    return outcome
 
 
 async def review_advisory(
@@ -820,8 +851,6 @@ async def review_advisory(
     from autoreviewer.review.simplify import verify_suggestions
 
     outcome = Outcome(block_at=block_at)
-    if not pr.reviewable:
-        return outcome
     run = await before_cutoff(
         deadline,
         lambda: run_role(

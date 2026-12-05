@@ -40,7 +40,8 @@ class Settings:
     logfire_include_content: bool = True
     """Send prompts, model output, and tool results (the reviewed code) to Logfire with each trace."""
     security: bool = True
-    """Run the security lens alongside correctness (see review/pipeline.py, review_lens)."""
+    """Run the security review alongside correctness: part of the blocking finder by default, its own lens with
+    PRISM_FOCUSED_AGENTS=false (see review/pipeline.py)."""
     dry: bool = True
     """Run the DRY lens: new code that re-implements an existing helper, the stdlib, or a dependency."""
     docs: bool = False
@@ -67,9 +68,9 @@ class Settings:
     """At most this many requests at once to each model, across every review (PRISM_MODEL_LANES,
     "model=n,..."; defaults in servers.DEFAULT_MODEL_LANES). Models not listed are unlimited."""
     max_concurrent_jobs: int = 1
-    """One review at a time: each already runs a finder per lens in parallel, about as many as the finders' model
-    has lanes (servers.DEFAULT_MODEL_LANES). Two at once left most requests waiting and pushed both past their
-    deadline."""
+    """One review at a time: each already runs 2 focused finders (blocking and advisory) in parallel, about as
+    many as the finders' model has lanes (servers.DEFAULT_MODEL_LANES). Two at once left most requests waiting
+    and pushed both past their deadline."""
     boodleton_base_url: str = DEFAULT_BASE_URL
     boodleton_api_key: str = field(default="", repr=False)
     models: Mapping[str, str] = field(default_factory=lambda: dict(DEFAULT_MODELS))

@@ -9,6 +9,7 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
+from pydantic import BaseModel
 from pydantic_ai import Agent, AgentRetries, ConcurrencyLimiter
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.models import Model
@@ -141,14 +142,13 @@ REPORT_TOOL = "report_finding"
 """The tool a lens calls to hand over a finding mid-run (pipeline.Judge)."""
 
 
-def lens_version(model_name: str, reasoning: ReasoningEffort | None = None) -> str:
-    """Fingerprint of what shapes a lens conversation; a saved one is only continued if it matches."""
+def _version(instructions: str, schema: type[BaseModel], model_name: str, reasoning: ReasoningEffort | None) -> str:
     material = "\n".join(
         [
-            _prompt("correctness.md"),
+            instructions,
             model_name,
             f"reasoning={reasoning}",
-            json.dumps(LensReport.model_json_schema(), sort_keys=True),
+            json.dumps(schema.model_json_schema(), sort_keys=True),
             ",".join(sorted([*READ_ONLY_TOOL_NAMES, REPORT_TOOL, READ_TOOL_NAME])),
             LENS_RULES,
         ]
@@ -156,12 +156,17 @@ def lens_version(model_name: str, reasoning: ReasoningEffort | None = None) -> s
     return hashlib.sha256(material.encode()).hexdigest()[:16]
 
 
+def lens_version(model_name: str, reasoning: ReasoningEffort | None = None) -> str:
+    """Fingerprint of what shapes a lens conversation; a saved one is only continued if it matches."""
+    return _version(_prompt("correctness.md"), LensReport, model_name, reasoning)
+
+
 def blocking_instructions() -> str:
     """Combined instructions for the focused blocking agent (correctness + security in one repo pass)."""
     header = (
         "You run both the **correctness** and **security** reviews for this pull request in a single pass.\n"
         'Tag every finding with `kind="correctness"` for functional defects or `kind="security"` for security '
-        "vulnerabilities. Ignore any line below saying another reviewer covers security or correctness: you "
+        "vulnerabilities. Ignore any line below that says another reviewer covers security or correctness. You "
         "cover both. Each reported finding is verified by its own independent checker."
     )
     return (
@@ -172,17 +177,7 @@ def blocking_instructions() -> str:
 
 def blocking_version(model_name: str, reasoning: ReasoningEffort | None = None) -> str:
     """Fingerprint of the focused blocking conversation (distinct from standalone correctness)."""
-    material = "\n".join(
-        [
-            blocking_instructions(),
-            model_name,
-            f"reasoning={reasoning}",
-            json.dumps(BlockingReport.model_json_schema(), sort_keys=True),
-            ",".join(sorted([*READ_ONLY_TOOL_NAMES, REPORT_TOOL, READ_TOOL_NAME])),
-            LENS_RULES,
-        ]
-    )
-    return hashlib.sha256(material.encode()).hexdigest()[:16]
+    return _version(blocking_instructions(), BlockingReport, model_name, reasoning)
 
 
 def blocking_agent(
@@ -198,7 +193,7 @@ def advisory_instructions(kinds: Sequence[AdvisoryKind], *, include_simplify: bo
     finding_kinds = ", ".join(f'"{kind}"' for kind in kinds)
     lines = [
         f"You run the enabled advisory reviews ({', '.join(enabled_names)}) for this pull request in a single pass.",
-        "Ignore any line below saying another reviewer covers one of the enabled categories listed here: you cover "
+        "Ignore any line below that says another reviewer covers one of the enabled categories listed here. You cover "
         "all of them. Never invent findings for categories not included below.",
     ]
     if kinds:
@@ -221,8 +216,7 @@ def advisory_instructions(kinds: Sequence[AdvisoryKind], *, include_simplify: bo
     for kind in kinds:
         sections.append(f"{headings[kind]}\n\n{_prompt(LENS_PROMPTS[kind][0])}{_references(kind)}")
     if include_simplify:
-        principles = "\n\n".join(_body(path.read_text()) for path in sorted(PSTACK.glob("principle-*.md")))
-        sections.append(f"# Simplifications (`suggestions`)\n\n{_prompt('simplify.md')}\n{principles}")
+        sections.append(f"# Simplifications (`suggestions`)\n\n{simplify_instructions()}")
     return "\n\n".join(sections)
 
 
@@ -320,11 +314,15 @@ def security_references(paths: Iterable[str]) -> str:
     )
 
 
+def simplify_instructions() -> str:
+    principles = "\n\n".join(_body(path.read_text()) for path in sorted(PSTACK.glob("principle-*.md")))
+    return f"{_prompt('simplify.md')}\n{principles}"
+
+
 def simplify_agent(
     model: Model, workspace: Workspace, *, compact_at: int = default_compact_at("simplify")
 ) -> Agent[None, SimplifyReport]:
-    principles = "\n\n".join(_body(path.read_text()) for path in sorted(PSTACK.glob("principle-*.md")))
-    return _agent(model, workspace, SimplifyReport, f"{_prompt('simplify.md')}\n{principles}", compact_at)
+    return _agent(model, workspace, SimplifyReport, simplify_instructions(), compact_at)
 
 
 def simplify_checker_agent(

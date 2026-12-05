@@ -13,7 +13,7 @@ import contextlib
 import logging
 import tempfile
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -147,31 +147,30 @@ async def _run_lens(
     )
 
 
-async def _survive(kind: str, block_at: int, run: Awaitable[Outcome], paths: Iterable[str]) -> Outcome:
+async def _survive(kind: str, block_at: int, run: Awaitable[Outcome], paths: Sequence[str]) -> Outcome:
     """The lens's outcome; if it fails (a model error after the client's retries, say), an empty one naming it,
     and the other lenses carry on. An advisory lens costs only its advice; a lens that can block leaves the
     review cut short, which never approves, so nothing fails open. Cancellation isn't caught: a superseded
     review still stops. A lens that finishes covers its kind over `paths`, the files it reviewed."""
-    try:
-        outcome = await run
-    except Exception:
-        logger.warning("the %s lens failed; the review goes on without it", kind, exc_info=True)
-        return Outcome(block_at=block_at, failed={kind})
-    outcome.covered |= {(kind, path) for path in paths}
-    return outcome
+    return await _survive_many((kind,), block_at, run, paths, label=kind, noun="lens")
 
 
 async def _survive_many(
-    kinds: Sequence[str], block_at: int, run: Awaitable[Outcome], paths: Iterable[str], *, label: str | None = None
+    kinds: Sequence[str],
+    block_at: int,
+    run: Awaitable[Outcome],
+    paths: Sequence[str],
+    *,
+    label: str | None = None,
+    noun: str = "agent",
 ) -> Outcome:
     """Like `_survive`, for a focused agent covering multiple kinds at once."""
     try:
         outcome = await run
     except Exception:
-        logger.warning("the %s agent failed; the review goes on without it", label or "/".join(kinds), exc_info=True)
+        logger.warning("the %s %s failed; the review goes on without it", label or "/".join(kinds), noun, exc_info=True)
         return Outcome(block_at=block_at, failed=set(kinds))
-    path_list = list(paths)
-    outcome.covered |= {(kind, path) for kind in kinds for path in path_list}
+    outcome.covered |= {(kind, path) for kind in kinds for path in paths}
     return outcome
 
 
@@ -495,7 +494,8 @@ async def review_change(
         progress = progress or Progress()
         # Continuing: only files changed since the last review, so each push doesn't repeat suggestions.
         scope = {change.path for change in continuation.changed_since} if continuation else None
-        advisory_spec = advisory(workspace) if advisory is not None else None
+        adv_target = pr if scope is None else _only(pr, scope)
+        advisory_spec = advisory(workspace) if advisory is not None and adv_target.reviewable else None
         # Each agent survives the others' failures: one model error costs that pass, not the review.
         async with asyncio.TaskGroup() as lenses_group:
             if blocking is not None:
@@ -527,7 +527,8 @@ async def review_change(
                             publish=publish,
                             deadline=deadline,
                         ),
-                        [change.path for change in pr.reviewable],
+                        # Continuing, it covers only what it re-read: the files changed since its last review.
+                        [change.path for change in (pr if scope is None else _only(pr, scope)).reviewable],
                         label="blocking",
                     )
                 )
@@ -560,31 +561,29 @@ async def review_change(
                 )
             advisory_task = None
             if advisory_spec is not None:
-                adv_target = pr if scope is None else _only(pr, scope)
-                if adv_target.reviewable:
-                    advisory_task = lenses_group.create_task(
-                        _survive_many(
-                            advisory_spec.kinds,
-                            block_at,
-                            review_advisory(
-                                adv_target,
-                                advisory_spec.finder,
-                                kinds=advisory_spec.kinds,
-                                verifiers=advisory_spec.verifiers,
-                                simplify_checker=advisory_spec.simplify_checker,
-                                root=workspace.root,
-                                progress=progress,
-                                block_at=block_at,
-                                max_posted=advisory_spec.max_posted,
-                                publish=publish,
-                                capabilities=[deadline.watch("advisory")] if deadline else (),
-                                sessions=sessions,
-                                deadline=deadline,
-                            ),
-                            [change.path for change in adv_target.reviewable],
-                            label="advisory",
-                        )
+                advisory_task = lenses_group.create_task(
+                    _survive_many(
+                        advisory_spec.kinds,
+                        block_at,
+                        review_advisory(
+                            adv_target,
+                            advisory_spec.finder,
+                            kinds=advisory_spec.kinds,
+                            verifiers=advisory_spec.verifiers,
+                            simplify_checker=advisory_spec.simplify_checker,
+                            root=workspace.root,
+                            progress=progress,
+                            block_at=block_at,
+                            max_posted=advisory_spec.max_posted,
+                            publish=publish,
+                            capabilities=[deadline.watch("advisory")] if deadline else (),
+                            sessions=sessions,
+                            deadline=deadline,
+                        ),
+                        [change.path for change in adv_target.reviewable],
+                        label="advisory",
                     )
+                )
             extra = []
             for spec in lenses:
                 target = pr if spec.whole_pr or scope is None else _only(pr, scope)
@@ -644,16 +643,10 @@ async def review_change(
     # A lens that can block and didn't finish, or whose candidates weren't all judged, never approves.
     outcome.cut_short = timed_out or bool(outcome.failed_blocking) or bool(outcome.cut - ADVISORY_KINDS)
     if deadline is not None:
-        uncovered: list[str] = []
-        for label in deadline.wrapped_up:
-            if label == "reviewer":
-                uncovered.append("correctness")
-            elif label == "blocking":
-                uncovered.extend(("correctness", "security"))
-            elif label == "advisory" and advisory_spec is not None:
-                uncovered.extend(advisory_spec.kinds)
-            else:
-                uncovered.append(label)
+        spread: dict[str, tuple[str, ...]] = {"reviewer": ("correctness",), "blocking": ("correctness", "security")}
+        if advisory_spec is not None:
+            spread["advisory"] = advisory_spec.kinds
+        uncovered = [kind for label in deadline.wrapped_up for kind in spread.get(label, (label,))]
         outcome.uncover(uncovered)
     # A candidate dropped unjudged leaves no trace in `reported`, so its kind can't call anything "fixed".
     outcome.uncover(outcome.cut)
@@ -740,16 +733,11 @@ async def _review(
     if check_id is not None and (published := await _published_result(deps, pull, check_id)) is not None:
         return published  # crashed after posting: never run models or post findings for this attempt again
     state = await _current(deps, repo, pull)
+    blocking, agents, version = deps.blocking, deps.agents, deps.lens_version
     if deps.select_blocking is not None:
         blocking, version = deps.select_blocking()
-        agents = deps.agents
-    elif deps.blocking is not None:
-        blocking, agents, version = deps.blocking, deps.agents, deps.lens_version
-    elif deps.select_correctness is not None:
-        blocking = None
+    elif deps.blocking is None and deps.select_correctness is not None:
         agents, version = deps.select_correctness()
-    else:
-        blocking, agents, version = None, deps.agents, deps.lens_version
     conversation = conversation_id(repo, pull.number)
     publisher = Publisher(
         deps.github,

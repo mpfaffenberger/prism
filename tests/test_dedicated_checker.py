@@ -7,6 +7,8 @@ from unittest.mock import Mock
 
 import pytest
 from pydantic import ValidationError
+from pydantic_ai import Agent
+from pydantic_ai.models import Model
 
 from autoreviewer.config_cli import main
 from autoreviewer.model_config import PrismConfig
@@ -62,13 +64,20 @@ def test_an_overflow_finder_on_the_checker_is_checked_by_the_pool(
         and overflow.models_note == "found by `openai:sol`, checks scheduled from model pool: openai:a, openai:b"
     )
     workspace = Workspace(tmp_path, "base", "head")
-    assert overflow.simplifier
-    simplify = overflow.simplifier(workspace)
-    pairs = [overflow.agents(workspace), *(lens.agents(workspace) for lens in overflow.lenses)]
-    for finder, check in [*pairs, (simplify.propose, simplify.check)]:
-        assert finder.model and finder.model.model_name == "sol"
-        checker = check()
-        assert checker.model and checker.model.model_name in {"a", "b"}
+    assert overflow.blocking and overflow.advisory and overflow.lenses == () and overflow.simplifier is None
+    b = overflow.blocking(workspace)
+    a = overflow.advisory(workspace)
+    assert a.simplify_checker is not None
+    for finder, checks in (
+        (b.finder, list(b.verifiers.values())),
+        (a.finder, [*a.verifiers.values(), a.simplify_checker]),
+    ):
+        assert isinstance(finder.model, Model) and finder.model.model_name == "sol"
+        for check in checks:
+            assert callable(check)
+            checker = check()
+            assert isinstance(checker, Agent) and isinstance(checker.model, Model)
+            assert checker.model.model_name in {"a", "b"}
     select.assert_not_called()
 
 
