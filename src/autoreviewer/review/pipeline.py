@@ -273,6 +273,105 @@ class Continuation:
     """What changed between the head the last review saw and this one."""
 
 
+@dataclass(frozen=True)
+class Carried:
+    """What the last review of this PR knew, when its conversation can't be continued (another prompt or model, a
+    moved merge-base, a rewritten history): a fresh conversation starts from its results instead of from nothing."""
+
+    prior: PriorReview
+    reasons: tuple[str, ...]
+    """Why the conversation isn't continued: VERSION_CHANGED, BASE_MOVED, FORCE_PUSH, ..."""
+    findings: list[dict[str, object]]
+    unverified: list[dict[str, object]]
+    dropped: list[dict[str, object]]
+    """The prior review's lists, re-anchored to this head when `anchored` (see diff.reanchor)."""
+    anchored: bool
+    """False when the last reviewed head couldn't be read: line numbers still refer to it."""
+
+
+# Why a review didn't continue the last one's conversation (job.review_change logs them; see memory.STARTS_LOG).
+NO_PRIOR = "no prior review"
+SAME_HEAD = "same head"
+VERSION_CHANGED = "version changed"
+BASE_MOVED = "base moved"
+FORCE_PUSH = "force-push"
+ANCESTRY_UNKNOWN = "ancestry unknown"
+NO_HISTORY = "no history"
+OLD_HEAD_GONE = "old head gone"
+
+_WHY_NOT_CONTINUED = {
+    VERSION_CHANGED: "the review's prompt, model or tools changed",
+    BASE_MOVED: "the base moved (the base branch was merged in, or the branch was rebased)",
+    FORCE_PUSH: "the branch's history was rewritten",
+    ANCESTRY_UNKNOWN: "GitHub couldn't say how the branch moved",
+    NO_HISTORY: "the earlier conversation couldn't be read",
+    OLD_HEAD_GONE: "the last reviewed head couldn't be fetched",
+}
+
+
+def _listed(finding: Mapping[str, object], *, reason: bool = False) -> str:
+    row = f"- {finding['path']}:{finding['line']} {finding['title']}"
+    if reason:
+        row += f": {finding['reason']}"
+    notes = []
+    if finding.get("since") == "deleted":
+        notes.append("the file has been deleted since")
+    elif finding.get("was"):
+        notes.append(f"was {finding['was']}")
+    if finding.get("since") == "changed":
+        notes.append("the code there has changed since")
+    return row + (f" ({'; '.join(notes)})" if notes else "")
+
+
+def _prior_sections(
+    findings: Sequence[Mapping[str, object]],
+    unverified: Sequence[Mapping[str, object]],
+    dropped: Sequence[Mapping[str, object]],
+    *,
+    posted: str,
+    unverifiable: str,
+    rejected: str,
+) -> list[str]:
+    """What an earlier review concluded, under the given headings: posted, unverified and rejected candidates."""
+    lines = [f"# {posted}\n", *(_listed(f) for f in findings)]
+    if not findings:
+        lines.append("- none")
+    if unverified:
+        lines.append(f"\n# {unverifiable} (check them again)\n")
+        lines.extend(_listed(f) for f in unverified)
+    if dropped:
+        lines.append(f"\n# {rejected} (don't re-report unless the code changed)\n")
+        lines.extend(_listed(f, reason=True) for f in dropped)
+    return lines
+
+
+def carried_prompt(carried: Carried) -> str:
+    prior = carried.prior
+    why = "; ".join(_WHY_NOT_CONTINUED.get(reason, reason) for reason in carried.reasons) or "it can't be continued"
+    where = (
+        "Line numbers have been moved to the current head."
+        if carried.anchored
+        else f"Line numbers refer to `{prior.head_sha[:7]}`, which can't be read any more: find each by its title."
+    )
+    lines = [
+        f"# An earlier review of this pull request\n\nAn earlier review saw `{prior.head_sha[:7]}`. This is a new "
+        f"conversation ({why}), so here is what it concluded. {where}\n",
+        # The blocking finder's prompt: the advisory lenses are told theirs through recall_prompt.
+        *_prior_sections(
+            *map(_blocking_only, (carried.findings, carried.unverified, carried.dropped)),
+            posted="Findings it posted",
+            unverifiable="Candidates it could not verify",
+            rejected="Candidates its verifier rejected",
+        ),
+    ]
+    lines.append(
+        "\nReview the whole pull request as usual. Re-check each finding above against the current code (it may be "
+        "fixed, moved, or still there) and include those that still hold in your report, with line numbers in the "
+        "current head."
+    )
+    return "\n".join(lines)
+
+
 def _row(change: ChangedPath) -> str:
     return f"- {change.status} {change.path} (+{change.added} -{change.removed})"
 
@@ -344,16 +443,17 @@ def continuation_prompt(pr: PullRequestText, continuation: Continuation) -> str:
     ]
     if more:
         lines.append(f"- ... and {more} more: use diff_since_last_review() to see them")
-    lines.append("\n# Findings you posted last time (line numbers refer to the old head)\n")
-    lines.extend(f"- {f['path']}:{f['line']} {f['title']}" for f in findings)
-    if not findings:
-        lines.append("- none")
-    if unverified:
-        lines.append("\n# Candidates that could not be verified last time (check them again)\n")
-        lines.extend(f"- {f['path']}:{f['line']} {f['title']}" for f in unverified)
-    if dropped:
-        lines.append("\n# Candidates the verifier rejected last time (don't re-report unless the code changed)\n")
-        lines.extend(f"- {f['path']}:{f['line']} {f['title']}: {f['reason']}" for f in dropped)
+    lines.append("")
+    lines.extend(
+        _prior_sections(
+            findings,
+            unverified,
+            dropped,
+            posted="Findings you posted last time (line numbers refer to the old head)",
+            unverifiable="Candidates that could not be verified last time",
+            rejected="Candidates the verifier rejected last time",
+        )
+    )
     lines.append(
         "\nRe-check each finding above against the new code (it may be fixed, moved, or still there), review "
         "what changed with diff_since_last_review(path), and return the complete list of findings for the PR "
@@ -839,6 +939,7 @@ async def _review_primary[R: _PrimaryReport](
     instructions: str,
     verifiers: Mapping[BlockingKind, CheckAgent[Verification]] | None = None,
     continuation: Continuation | None = None,
+    carried: Carried | None = None,
     sessions: RoleSessions | None = None,
     lens_capabilities: Sequence[AbstractCapability[None]] = (),
     conversation: str | None = None,
@@ -858,6 +959,8 @@ async def _review_primary[R: _PrimaryReport](
         history = continuation.history
         prompt = continuation_prompt(pr, continuation) + "\n\n" + prompt
     else:
+        if carried:
+            prompt = carried_prompt(carried) + "\n\n" + prompt
         history = await sessions.history(role, finder) if sessions else None
     progress.set_phase("Continuing the last review" if continuation or history else phase)
     judge = Judge(
@@ -924,6 +1027,7 @@ async def review(
     verifier: CheckAgent[Verification],
     *,
     continuation: Continuation | None = None,
+    carried: Carried | None = None,
     sessions: RoleSessions | None = None,
     lens_capabilities: Sequence[AbstractCapability[None]] = (),
     conversation: str | None = None,
@@ -942,6 +1046,7 @@ async def review(
         phase="Reviewing the change",
         instructions=LENS_RULES,
         continuation=continuation,
+        carried=carried,
         sessions=sessions,
         lens_capabilities=lens_capabilities,
         conversation=conversation,
@@ -960,6 +1065,7 @@ async def review_blocking(
     *,
     instructions: str | None = None,
     continuation: Continuation | None = None,
+    carried: Carried | None = None,
     sessions: RoleSessions | None = None,
     lens_capabilities: Sequence[AbstractCapability[None]] = (),
     conversation: str | None = None,
@@ -982,6 +1088,7 @@ async def review_blocking(
         instructions=combined,
         verifiers=verifiers,
         continuation=continuation,
+        carried=carried,
         sessions=sessions,
         lens_capabilities=lens_capabilities,
         conversation=conversation,

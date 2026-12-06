@@ -378,11 +378,14 @@ async def test_a_continued_review_tells_the_advisory_agent_what_earlier_reviews_
     }
 
 
-async def test_a_continued_review_recalls_the_last_posts_when_github_cant_be_read(tmp_path: Path) -> None:
+@pytest.mark.parametrize("how", ["continued", "carried"])
+async def test_a_continued_review_recalls_the_last_posts_when_github_cant_be_read(tmp_path: Path, how: str) -> None:
+    """Carried too: a new prompt or model starts a new blocking conversation, but the advice is still recalled."""
     repo = _repo(tmp_path)
     github = FakeGitHub(repo)
     memory = ReviewMemory(tmp_path / "memory")
     prompts: list[str] = []
+    blocking_prompts: list[str] = []
     report = AdvisoryReport(
         findings=[
             AdvisoryFinding(
@@ -396,7 +399,7 @@ async def test_a_continued_review_recalls_the_last_posts_when_github_cant_be_rea
     def blocking(workspace: Workspace) -> BlockingReview:
         empty = BlockingReport(findings=[], overall_correct=True, reviewed=[])
         return BlockingReview(
-            finder=blocking_agent(_scripted(empty, []), workspace),
+            finder=blocking_agent(_scripted(empty, blocking_prompts), workspace),
             verifiers={"correctness": _verdict(True, "ok"), "security": _verdict(True, "ok")},
         )
 
@@ -410,20 +413,25 @@ async def test_a_continued_review_recalls_the_last_posts_when_github_cant_be_rea
     async def unreadable() -> list[EarlierThread]:
         raise RuntimeError("GraphQL: rate limited")
 
-    async def review_at(head: str) -> Reviewed:
+    async def review_at(head: str, version: str = "v") -> Reviewed:
         state = PullRequestState(head, repo.base, "open", False, "Parsers", "")
         result = await review_change(
             reader=github, source=Source(repo), agents=Mock(), blocking=blocking, advisory=advisory,
             work_dir=tmp_path, repo=REPO, number=9, state=state, head_sha=head, memory=memory,
-            lens_version="v", earlier=unreadable,
+            lens_version=version, earlier=unreadable,
         )  # fmt: skip
         assert isinstance(result, Reviewed) and result.remember is not None
         memory.remember(conversation_id(REPO, 9), result.remember)
         return result
 
     await review_at(repo.head)
-    await review_at(add_commit(repo, {"a.py": "a = 3\nparse = int\nparse2 = int\n"}))
+    await review_at(
+        add_commit(repo, {"a.py": "a = 3\nparse = int\nparse2 = int\n"}), "v" if how == "continued" else "v2"
+    )
     assert "## Posted by the last review" in prompts[1] and "- [docs] a.py:1 [P2] Document a" in prompts[1]
+    if how == "carried":
+        assert "# An earlier review of this pull request" in blocking_prompts[-1]
+        assert "Document a" not in blocking_prompts[-1]  # advice is the advisory lens's to recall, not the finder's
 
 
 async def test_the_separate_simplifiers_rejections_are_remembered_and_recalled(tmp_path: Path) -> None:
