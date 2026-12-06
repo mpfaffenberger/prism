@@ -83,7 +83,12 @@ class ReviewMemory:
             return None  # nothing usable: the next review starts fresh
 
     async def history(self, conversation: str, prior: PriorReview) -> list[ModelMessage]:
-        return await continue_run(self._store(conversation), run_id=prior.run_id)
+        """The last review's conversation; empty if its steps are gone (the review then carries its findings)."""
+        try:
+            return await continue_run(self._store(conversation), run_id=prior.run_id)
+        except LookupError:
+            logger.warning("%s: the last review's conversation can't be read", conversation)
+            return []
 
     def remember(self, conversation: str, review: PriorReview) -> None:
         directory = self.directory(conversation)

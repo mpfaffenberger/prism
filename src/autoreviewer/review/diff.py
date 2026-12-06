@@ -155,7 +155,7 @@ def _moves(diff: str) -> dict[str, _Moved]:
     moved: dict[str, _Moved] = {}
     old: str | None = None
     new: str | None = None
-    deleted = False
+    deleted = in_hunks = False
     hunks: list[tuple[int, int, int, int]] = []
 
     def flush() -> None:
@@ -165,7 +165,13 @@ def _moves(diff: str) -> dict[str, _Moved]:
     for raw in diff.splitlines():
         if raw.startswith("diff --git "):
             flush()
-            old, new, deleted, hunks = None, None, False, []
+            old, new, deleted, in_hunks, hunks = None, None, False, False, []
+        elif match := _OLD_HUNK.match(raw):
+            a, b, c, d = match.groups()
+            hunks.append((int(a), 1 if b is None else int(b), int(c), 1 if d is None else int(d)))
+            in_hunks = True
+        elif in_hunks:
+            continue  # the file's own lines ("+++ b/x" may be content): only its header names files
         elif raw.startswith("rename from "):
             old = raw.removeprefix("rename from ")
         elif raw.startswith("rename to "):
@@ -176,9 +182,6 @@ def _moves(diff: str) -> dict[str, _Moved]:
             old = raw.removeprefix("--- a/")
         elif raw.startswith("+++ b/"):
             new = raw.removeprefix("+++ b/")
-        elif match := _OLD_HUNK.match(raw):
-            a, b, c, d = match.groups()
-            hunks.append((int(a), 1 if b is None else int(b), int(c), 1 if d is None else int(d)))
     flush()
     return moved
 

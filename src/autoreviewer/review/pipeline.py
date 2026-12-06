@@ -260,6 +260,7 @@ BASE_MOVED = "base moved"
 FORCE_PUSH = "force-push"
 ANCESTRY_UNKNOWN = "ancestry unknown"
 NO_HISTORY = "no history"
+OLD_HEAD_GONE = "old head gone"
 
 _WHY_NOT_CONTINUED = {
     VERSION_CHANGED: "the review's prompt, model or tools changed",
@@ -267,6 +268,7 @@ _WHY_NOT_CONTINUED = {
     FORCE_PUSH: "the branch's history was rewritten",
     ANCESTRY_UNKNOWN: "GitHub couldn't say how the branch moved",
     NO_HISTORY: "the earlier conversation couldn't be read",
+    OLD_HEAD_GONE: "the last reviewed head couldn't be fetched",
 }
 
 
@@ -284,6 +286,28 @@ def _listed(finding: Mapping[str, object], *, reason: bool = False) -> str:
     return row + (f" ({'; '.join(notes)})" if notes else "")
 
 
+def _prior_sections(
+    findings: Sequence[Mapping[str, object]],
+    unverified: Sequence[Mapping[str, object]],
+    dropped: Sequence[Mapping[str, object]],
+    *,
+    posted: str,
+    unverifiable: str,
+    rejected: str,
+) -> list[str]:
+    """What an earlier review concluded, under the given headings: posted, unverified and rejected candidates."""
+    lines = [f"# {posted}\n", *(_listed(f) for f in findings)]
+    if not findings:
+        lines.append("- none")
+    if unverified:
+        lines.append(f"\n# {unverifiable} (check them again)\n")
+        lines.extend(_listed(f) for f in unverified)
+    if dropped:
+        lines.append(f"\n# {rejected} (don't re-report unless the code changed)\n")
+        lines.extend(_listed(f, reason=True) for f in dropped)
+    return lines
+
+
 def carried_prompt(carried: Carried) -> str:
     prior = carried.prior
     why = "; ".join(_WHY_NOT_CONTINUED.get(reason, reason) for reason in carried.reasons) or "it can't be continued"
@@ -295,17 +319,15 @@ def carried_prompt(carried: Carried) -> str:
     lines = [
         f"# An earlier review of this pull request\n\nAn earlier review saw `{prior.head_sha[:7]}`. This is a new "
         f"conversation ({why}), so here is what it concluded. {where}\n",
-        "# Findings it posted\n",
-        *(_listed(f) for f in carried.findings),
+        *_prior_sections(
+            carried.findings,
+            carried.unverified,
+            carried.dropped,
+            posted="Findings it posted",
+            unverifiable="Candidates it could not verify",
+            rejected="Candidates its verifier rejected",
+        ),
     ]
-    if not carried.findings:
-        lines.append("- none")
-    if carried.unverified:
-        lines.append("\n# Candidates it could not verify (check them again)\n")
-        lines.extend(_listed(f) for f in carried.unverified)
-    if carried.dropped:
-        lines.append("\n# Candidates its verifier rejected (don't re-report unless the code changed)\n")
-        lines.extend(_listed(f, reason=True) for f in carried.dropped)
     lines.append(
         "\nReview the whole pull request as usual. Re-check each finding above against the current code (it may be "
         "fixed, moved, or still there) and include those that still hold in your report, with line numbers in the "
@@ -348,16 +370,17 @@ def continuation_prompt(pr: PullRequestText, continuation: Continuation) -> str:
     ]
     if more:
         lines.append(f"- ... and {more} more: use diff_since_last_review() to see them")
-    lines.append("\n# Findings you posted last time (line numbers refer to the old head)\n")
-    lines.extend(_listed(f) for f in prior.findings)
-    if not prior.findings:
-        lines.append("- none")
-    if prior.unverified:
-        lines.append("\n# Candidates that could not be verified last time (check them again)\n")
-        lines.extend(_listed(f) for f in prior.unverified)
-    if prior.dropped:
-        lines.append("\n# Candidates the verifier rejected last time (don't re-report unless the code changed)\n")
-        lines.extend(_listed(f, reason=True) for f in prior.dropped)
+    lines.append("")
+    lines.extend(
+        _prior_sections(
+            prior.findings,
+            prior.unverified,
+            prior.dropped,
+            posted="Findings you posted last time (line numbers refer to the old head)",
+            unverifiable="Candidates that could not be verified last time",
+            rejected="Candidates the verifier rejected last time",
+        )
+    )
     lines.append(
         "\nRe-check each finding above against the new code (it may be fixed, moved, or still there), review "
         "what changed with diff_since_last_review(path), and return the complete list of findings for the PR "

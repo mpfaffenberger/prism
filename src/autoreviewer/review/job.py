@@ -43,6 +43,7 @@ from autoreviewer.review.pipeline import (
     MAX_FINDINGS,
     NO_HISTORY,
     NO_PRIOR,
+    OLD_HEAD_GONE,
     SAME_HEAD,
     VERSION_CHANGED,
     Carried,
@@ -504,7 +505,7 @@ async def review_change(
                 changed_since = await read_changes_since_previous(workspace)
                 continuation = Continuation(prior, history, head_sha, changed_since)
             else:
-                reasons = reasons or (NO_HISTORY,)
+                reasons = reasons or ((NO_HISTORY,) if workspace.previous else (OLD_HEAD_GONE,))
                 carried = await _carry(workspace, prior, reasons)
                 # A new conversation has no "last review" of its own to diff against: no diff_since_last_review.
                 workspace = replace(workspace, previous=None)

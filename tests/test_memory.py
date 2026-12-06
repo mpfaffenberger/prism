@@ -13,7 +13,7 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, ToolCallPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from autoreviewer.github import PullRequestState, Repo
+from autoreviewer.github import Comparison, PullRequestState, Repo
 from autoreviewer.review.agents import correctness_agent, verifier_agent
 from autoreviewer.review.job import ReviewDeps, Reviewed, review_and_post, review_change
 from autoreviewer.review.memory import STARTS_LOG, PriorReview, ReviewMemory, conversation_id
@@ -29,6 +29,7 @@ from tests.review_fakes import (
     LocalSource,
     add_commit,
     finding,
+    git,
     verifier_model,
 )
 
@@ -227,6 +228,116 @@ async def test_a_vanished_previous_head_carries_the_old_lines(
     assert "- stats.py:5 [P1] Mean is off by one\n" in prompt
     entry = starts(memory, tmp_path)[-1]
     assert entry["reasons"] == ["force-push"] and entry["carried"]["anchored"] is False
+
+
+class FlakyAncestry(FakeGitHub):
+    """GitHub's compare fails (a 502, say) when asked how the last reviewed head relates to the new one."""
+
+    async def compare(self, repo: Repo, base_sha: str, head_sha: str) -> Comparison:
+        if base_sha == self.repo.head:
+            raise RuntimeError("502 Bad Gateway")
+        return await super().compare(repo, base_sha, head_sha)
+
+
+async def test_unknown_ancestry_never_resumes_but_carries_the_findings(
+    repo: GitRepo, memory: ReviewMemory, tmp_path: Path
+) -> None:
+    spy = LensSpy([finding(5)])
+    await review_at(FakeGitHub(repo), repo.head, spy, memory, tmp_path)
+    await review_at(FlakyAncestry(repo), add_commit(repo, {"notes.py": "X = 1\n"}), spy, memory, tmp_path)
+
+    prompts = spy.runs[-1]["prompts"]
+    assert len(prompts) == 1 and "New commits" not in prompts[0]  # an unproven history is never replayed
+    assert "# An earlier review of this pull request" in prompts[0]
+    assert "GitHub couldn't say how the branch moved" in prompts[0]
+    assert "- stats.py:5 [P1] Mean is off by one\n" in prompts[0]
+    entry = starts(memory, tmp_path)[-1]
+    assert (entry["mode"], entry["reasons"]) == ("carried", ["ancestry unknown"])
+
+
+async def test_every_reason_that_applies_is_named(repo: GitRepo, memory: ReviewMemory, tmp_path: Path) -> None:
+    github, spy = FakeGitHub(repo), LensSpy([finding(5)])
+    await review_at(github, repo.head, spy, memory, tmp_path)
+    prior = memory.last(CONVERSATION)
+    assert prior is not None
+    memory.remember(CONVERSATION, PriorReview(**{**prior.__dict__, "base_sha": "f" * 40}))
+    head = add_commit(repo, {"stats.py": "# rewritten\n" + HEAD_SOURCE}, branch_from=repo.base)
+    await review_at(github, head, spy, memory, tmp_path, version="v2")
+    assert starts(memory, tmp_path)[-1]["reasons"] == ["version changed", "base moved", "force-push"]
+    prompt = spy.runs[-1]["prompts"][0]
+    assert "prompt, model or tools changed; the base moved" in prompt and "history was rewritten" in prompt
+
+
+async def test_an_unreadable_conversation_carries_the_findings(
+    repo: GitRepo, memory: ReviewMemory, tmp_path: Path
+) -> None:
+    github, spy = FakeGitHub(repo), LensSpy([finding(5)])
+    await review_at(github, repo.head, spy, memory, tmp_path)
+    prior = memory.last(CONVERSATION)
+    assert prior is not None
+    memory.remember(CONVERSATION, PriorReview(**{**prior.__dict__, "run_id": "never-written"}))
+    await review_at(github, add_commit(repo, {"notes.py": "X = 1\n"}), spy, memory, tmp_path)
+    prompts = spy.runs[-1]["prompts"]
+    assert len(prompts) == 1 and "the earlier conversation couldn't be read" in prompts[0]
+    assert "- stats.py:5 [P1] Mean is off by one\n" in prompts[0]
+    assert (starts(memory, tmp_path)[-1]["mode"], starts(memory, tmp_path)[-1]["reasons"]) == (
+        "carried",
+        ["no history"],
+    )
+
+
+class UnfetchablePrevious(LocalSource):
+    """The last reviewed head can't be fetched (GitHub still says the new head adds to it)."""
+
+    async def checkout(self, repo: Repo, *, head: str, base: str, dest: Path, previous: str | None = None) -> Workspace:
+        return await super().checkout(repo, head=head, base=base, dest=dest, previous="0" * 40 if previous else None)
+
+
+async def test_an_unfetchable_old_head_is_named_as_such(repo: GitRepo, memory: ReviewMemory, tmp_path: Path) -> None:
+    github, spy = FakeGitHub(repo), LensSpy([finding(5)])
+    await review_at(github, repo.head, spy, memory, tmp_path)
+    head = add_commit(repo, {"notes.py": "X = 1\n"})
+    state = PullRequestState(head_sha=head, base_sha=repo.base, state="open", draft=False, title="t", body="")
+    result = await review_change(
+        reader=github, source=UnfetchablePrevious(repo), agents=spy.agents, work_dir=tmp_path,
+        repo=REPO, number=NUMBER, state=state, head_sha=head, memory=memory, lens_version="v1",
+    )  # fmt: skip
+    assert isinstance(result, Reviewed)
+    prompt = spy.runs[-1]["prompts"][0]
+    assert len(spy.runs[-1]["prompts"]) == 1 and "the last reviewed head couldn't be fetched" in prompt
+    assert f"Line numbers refer to `{repo.head[:7]}`" in prompt
+    entry = starts(memory, tmp_path)[-1]
+    assert (entry["mode"], entry["reasons"], entry["carried"]["anchored"]) == ("carried", ["old head gone"], False)
+
+
+async def test_a_renamed_file_carries_its_findings_along(repo: GitRepo, memory: ReviewMemory, tmp_path: Path) -> None:
+    github, spy = FakeGitHub(repo), LensSpy([finding(5)])
+    await review_at(github, repo.head, spy, memory, tmp_path)
+    git(repo.path, "checkout", "-q", "-B", "renamed", repo.head)
+    git(repo.path, "mv", "stats.py", "mathlib.py")
+    git(repo.path, "commit", "-qm", "rename")
+    head = git(repo.path, "rev-parse", "HEAD")
+    git(repo.path, "checkout", "-q", "main")
+    await review_at(github, head, spy, memory, tmp_path, version="v2")  # carried, so the rename is re-anchored
+    assert "- mathlib.py:5 [P1] Mean is off by one (was stats.py:5)" in spy.runs[-1]["prompts"][0]
+    assert starts(memory, tmp_path)[-1]["carried"]["anchored"] is True
+
+
+async def test_carried_findings_say_when_their_code_changed_or_their_file_is_gone(
+    repo: GitRepo, memory: ReviewMemory, tmp_path: Path
+) -> None:
+    github, spy = FakeGitHub(repo), LensSpy([finding(5), finding(1, path="notes.py", title="Greeting is rude")])
+    await review_at(github, repo.head, spy, memory, tmp_path)
+    git(repo.path, "checkout", "-q", "-B", "changed", repo.head)
+    (repo.path / "stats.py").write_text(FIXED + "# fixed\n")  # line 5 rewritten (FIXED alone is the base)
+    git(repo.path, "rm", "-q", "notes.py")
+    git(repo.path, "commit", "-qam", "fix and delete")
+    head = git(repo.path, "rev-parse", "HEAD")
+    git(repo.path, "checkout", "-q", "main")
+    await review_at(github, head, spy, memory, tmp_path, version="v2")
+    prompt = spy.runs[-1]["prompts"][0]
+    assert "- stats.py:5 [P1] Mean is off by one (the code there has changed since)" in prompt
+    assert "- notes.py:1 [P1] Greeting is rude (the file has been deleted since)" in prompt
 
 
 def test_the_start_log_rolls_over(memory: ReviewMemory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -75,3 +75,15 @@ def test_renames_deletions_and_untouched_files(tmp_path: Path) -> None:
 def test_other_fields_are_kept_and_odd_ones_left_alone() -> None:
     finding = {"path": "a.py", "line": "7", "title": "t", "reason": "r"}
     assert reanchor([finding], "") == [{**finding, "was": "", "since": ""}]
+
+
+def test_file_content_never_reads_as_a_file_header(tmp_path: Path) -> None:
+    """A line "++ b/x" added to a file shows as "+++ b/x" in the diff: it must not redirect findings."""
+    doc = "".join(f"doc {n}\n" for n in range(1, 6))
+    sneaky = doc + "++ b/elsewhere.py\n-- a/core.py\n"
+    text = diff(tmp_path, {"docs.md": doc, "core.py": OLD}, {"docs.md": sneaky, "core.py": None})
+    assert "+++ b/elsewhere.py" in text
+    assert moved([at(2, "docs.md"), at(3, "core.py")], text) == [
+        ("docs.md", 2, "", ""),
+        ("core.py", 3, "", "deleted"),
+    ]
