@@ -105,6 +105,17 @@ class ReviewThread:
     """Minimized as resolved: how the bot marks a thread done, since it can't resolve it."""
 
 
+@dataclass(frozen=True)
+class CheckRun:
+    """The latest check run of one name on a commit."""
+
+    name: str
+    status: str
+    """"queued", "in_progress", "completed", ..."""
+    conclusion: str | None
+    """Once completed: "success", "failure", "neutral", "skipped", "cancelled", "timed_out", ..."""
+
+
 _REVIEW_THREADS = """query($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
     reviewThreads(first: 100, after: $after) {
@@ -190,6 +201,11 @@ class PullRequests(PullRequestReader, Protocol):
     async def review_threads(self, repo: Repo, number: int) -> list[ReviewThread]: ...
 
     async def set_settled(self, repo: Repo, thread: ReviewThread, *, settled: bool) -> None: ...
+
+    async def check_runs(self, repo: Repo, sha: str) -> list[CheckRun]:
+        """The latest check run of each name on commit `sha` (GitHub Actions and other Apps; legacy commit
+        statuses need a permission the App doesn't ask for)."""
+        ...
 
 
 class Conversations(PullRequests, Protocol):
@@ -426,6 +442,24 @@ class GitHubApp:
     async def set_settled(self, repo: Repo, thread: ReviewThread, *, settled: bool) -> None:
         github = self._as_installation(repo.installation_id)
         await github.async_graphql(_SET_SETTLED[settled], {"id": thread.root_node_id})
+
+    async def check_runs(self, repo: Repo, sha: str) -> list[CheckRun]:
+        github = self._as_installation(repo.installation_id)
+        found: list[CheckRun] = []
+        page = 1
+        while True:
+            # Raw JSON, not githubkit's models: only a few fields matter.
+            response = await github.rest.checks.async_list_for_ref(
+                repo.owner, repo.name, sha, filter_="latest", per_page=100, page=page
+            )
+            runs = response.json().get("check_runs") or []
+            found += [
+                CheckRun(str(run.get("name") or ""), str(run.get("status") or ""), run.get("conclusion"))
+                for run in runs
+            ]
+            if len(runs) < 100:
+                return found
+            page += 1
 
     async def posted_comments(self, repo: Repo, number: int, *, author: str) -> list[PostedComment]:
         return [

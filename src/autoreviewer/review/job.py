@@ -62,6 +62,7 @@ from autoreviewer.review.schemas import (
     Verification,
 )
 from autoreviewer.review.sessions import RoleSessions
+from autoreviewer.review.settled import SettledCheck, SettledMode, settled_check
 from autoreviewer.review.simplify import SimplifierFactory, suggest
 from autoreviewer.review.workspace import RepoSource, Workspace, read_changes, read_changes_since_previous
 from autoreviewer.web.routing import PullRequestUpdated, ThreadReply
@@ -211,6 +212,8 @@ class ReviewDeps:
     """After this, every lens wraps up with what it has (see deadline.py)."""
     hard_deadline_s: float = MAX_REVIEW_S
     """After this, the review is cancelled: no verdict (findings already posted stay)."""
+    settled: SettledMode | None = None
+    """Skip the advisory lenses on a small push to a settled PR (see settled.py); None always runs them."""
 
 
 @dataclass(frozen=True)
@@ -418,6 +421,7 @@ async def review_change(
     publish: Publish | None = None,
     deadline: Deadline | None = None,
     attempt: str | None = None,
+    settled: SettledCheck | None = None,
 ) -> Reviewed | CheckResult:
     """Review one PR head: check it out, find what changed, run lens and verifier.
 
@@ -426,6 +430,9 @@ async def review_change(
     starts fresh. Returns the findings (plus what to remember, which the caller saves only once it knows
     the PR is still open), or a CheckResult when there is nothing to review or it is too large. Shared
     by the bot's job (which then posts) and on-demand reviews (which print).
+
+    With `settled`, a continued review asks it whether the PR is settled and this push small: if so, only the
+    blocking review runs (no advisory finder, advisory lenses or simplifier).
     """
     base = (await reader.compare(repo, state.base_sha, head_sha)).merge_base
     conversation = conversation_id(repo, number)
@@ -482,6 +489,13 @@ async def review_change(
             if history:
                 changed_since = await read_changes_since_previous(workspace)
                 continuation = Continuation(prior, history, head_sha, changed_since)
+        progress = progress or Progress()
+        skip_advisory = None
+        if continuation is not None and settled is not None:
+            skip_advisory = await settled(continuation.prior.head_sha, continuation.changed_since)
+            if skip_advisory:
+                logger.info("%s at %s: advisory lenses skipped (%s)", conversation, head_sha[:7], skip_advisory)
+                progress.note(f"Advisory lenses skipped: {skip_advisory}.")
         persistence, run_id = memory.persistence(conversation) if memory else (None, "")
         try:
             unchecked: set[str] = set()
@@ -491,11 +505,12 @@ async def review_change(
             logger.exception("%s at %s: lint checks skipped", conversation, head_sha[:7])
             linted, lint_ran, unchecked = [], False, set()
         pr = PullRequestText(state.title, state.body, selection.reviewable, selection.skipped, patches)
-        progress = progress or Progress()
         # Continuing: only files changed since the last review, so each push doesn't repeat suggestions.
         scope = {change.path for change in continuation.changed_since} if continuation else None
         adv_target = pr if scope is None else _only(pr, scope)
-        advisory_spec = advisory(workspace) if advisory is not None and adv_target.reviewable else None
+        advisory_spec = (
+            advisory(workspace) if advisory is not None and adv_target.reviewable and not skip_advisory else None
+        )
         # Each agent survives the others' failures: one model error costs that pass, not the review.
         async with asyncio.TaskGroup() as lenses_group:
             if blocking is not None:
@@ -586,6 +601,8 @@ async def review_change(
                 )
             extra = []
             for spec in lenses:
+                if skip_advisory and spec.kind in ADVISORY_KINDS:
+                    continue
                 target = pr if spec.whole_pr or scope is None else _only(pr, scope)
                 if target.reviewable:
                     run = _run_lens(
@@ -601,7 +618,7 @@ async def review_change(
                     paths = [change.path for change in target.reviewable]
                     extra.append(lenses_group.create_task(_survive(spec.kind, block_at, run, paths)))
             simplify_task = None
-            if simplifier is not None:
+            if simplifier is not None and not skip_advisory:
                 simplify_task = lenses_group.create_task(
                     suggest(
                         pr,
@@ -616,6 +633,7 @@ async def review_change(
                     )
                 )
         outcome = primary.result()
+        outcome.advisory_skipped = skip_advisory or ""
         # The lint findings reach the outcome through the primary lens (`checked`): without it, they're lost.
         if lint_ran and "correctness" not in outcome.failed and len(linted) < MAX_LINT_FINDINGS:
             outcome.covered |= {
@@ -774,6 +792,11 @@ async def _review(
                 publish=publisher,
                 deadline=deadline,
                 attempt=attempt,
+                settled=(
+                    settled_check(deps.settled, deps.github, repo, pull.number, bot_login=deps.bot_login)
+                    if deps.settled is not None
+                    else None
+                ),
             ),
         )
 
@@ -879,6 +902,8 @@ def _summary(outcome: Outcome) -> CheckResult:
         notes += f" {len(advisory)} advisory (non-blocking) finding(s) posted."
     if simplify:
         notes += f" {len(simplify)} optional simplification(s) suggested."
+    if outcome.advisory_skipped:
+        notes += " Advisory lenses skipped: the PR is settled and this push is small."
     if outcome.rejected:
         notes += f" {len(outcome.rejected)} candidate finding(s) were dropped by verification."
     if unchecked := outcome.unchecked:

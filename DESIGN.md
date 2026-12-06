@@ -191,6 +191,18 @@ Security and DRY are both `Lens` records (`review/job.py`): a kind, an agent pai
 `agents.lens_pair()`, optional run instructions, and whether a continued review re-reads the whole PR.
 Adding a lens is a prompt pair plus one line in `web/app.py: build_lenses`.
 
+**Settled mode** (`review/settled.py`, Dec 6, on by default: `PRISM_SETTLED`). The advisory lenses review
+fresh each push and remember nothing they said, so every push brings new advice and the thread count never
+converges: on #65, rounds added 6, 11, 18 and 19 threads (41 of 54 advisory) though every thread was resolved.
+A PR is *settled* when every thread the bot started is resolved (by a person, or minimized as resolved by the
+bot) and every check run on the last reviewed commit completed green (success, neutral or skipped). A push that
+continues that review on a settled PR runs only the blocking finder (correctness + security); the advisory
+finder, the advisory lenses and the simplifier are skipped, and the check summary says so. A push over
+`PRISM_SETTLED_MAX_LINES` (200) reviewable lines or `PRISM_SETTLED_MAX_FILES` (10) files since the last review
+still gets everything. A first review, a force-push or a new model never continues, so it always gets
+everything too. A failed GitHub read or a check still running counts as not settled. Only check runs count:
+legacy commit statuses need a permission the App doesn't ask for.
+
 ### Simplify (optional, one-click)
 
 `review/simplify.py`, guided by pstack's principles (Lauren Tan's, MIT, vendored verbatim and pinned in
