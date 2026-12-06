@@ -65,15 +65,17 @@ _HEADING = "**{rank}{title}** ({kind}{gate})"
 _POSTED_TITLE = re.compile(
     r"\A"
     + re.escape(_HEADING.partition("{rank}")[0])
-    + r"\[P[0-3]\] ([^\n]*)"
+    + r"(\[P[0-3]\] )?([^\n]*)"
     + re.escape(_HEADING.partition("{title}")[2].partition("{kind}")[0])
 )
 
 
-def posted_title(body: str) -> str | None:
-    """The title of a finding as comment_body wrote it, or None for a body it didn't write (a simplification's
-    has no priority)."""
-    return match[1] if (match := _POSTED_TITLE.match(body)) else None
+def posted_title(body: str, *, ranked: bool = True) -> str | None:
+    """The title of a finding as comment_body wrote it, or None for a body it didn't write. With `ranked`, None
+    for a simplification's too (it has no priority)."""
+    if (match := _POSTED_TITLE.match(body)) is None or (ranked and match[1] is None):
+        return None
+    return match[2]
 
 
 def comment_body(finding: Finding, *, blocking: bool = True) -> str:

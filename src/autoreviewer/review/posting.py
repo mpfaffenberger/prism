@@ -11,7 +11,7 @@ import asyncio
 import hashlib
 import logging
 import re
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import replace
 from typing import cast
 
@@ -29,7 +29,16 @@ from autoreviewer.github import (
     adds_to,
 )
 from autoreviewer.review.deadline import Deadline
-from autoreviewer.review.pipeline import Outcome, Withdrawal, blocks, blocks_at, normal_title, same_defect
+from autoreviewer.review.pipeline import (
+    EarlierThread,
+    Outcome,
+    ThreadState,
+    Withdrawal,
+    blocks,
+    blocks_at,
+    normal_title,
+    same_defect,
+)
 from autoreviewer.review.render import comment_body, posted_title, review_body
 from autoreviewer.review.schemas import Finding
 
@@ -126,6 +135,48 @@ def finding_comments(comments: Iterable[PostedComment]) -> Iterator[tuple[Posted
     for comment in comments:
         if comment.in_reply_to is None and (match := finding_marker(comment.body)):
             yield comment, match
+
+
+def earlier_threads(
+    comments: Iterable[PostedComment],
+    threads: Iterable[ReviewThread],
+    *,
+    replied: Collection[int],
+    kinds: Collection[str],
+) -> list[EarlierThread]:
+    """The bot's finding threads of `kinds` (its `comments`), each with how it stands: fixed (resolved after the
+    code under it changed), declined (resolved or withdrawn with that code unchanged, or replied to by someone
+    else, the threads in `replied`, without changing it), or open. Resolved means by a person, settled by the bot,
+    or hidden by a moderator."""
+    comments = list(comments)
+    withdrawn = withdrawn_threads(comments)
+    by_root = {thread.root_comment_id: thread for thread in threads}
+    found: list[EarlierThread] = []
+    for root in comments:
+        match = finding_marker(root.body) if root.in_reply_to is None else None
+        if not match or match[3] not in kinds or (title := posted_title(root.body, ranked=False)) is None:
+            continue
+        changed = root.line is None
+        thread = by_root.get(root.id)
+        state: ThreadState = "open"
+        if thread is not None and (thread.resolved or thread.hidden):
+            state = "fixed" if changed else "declined"
+        elif not changed and (root.id in withdrawn or root.id in replied):
+            state = "declined"
+        found.append(EarlierThread(match[3], root.path, root.line, " ".join(title.split()), state))
+    return found
+
+
+async def read_earlier_threads(
+    github: PullRequests, repo: Repo, number: int, *, author: str, kinds: Collection[str]
+) -> list[EarlierThread]:
+    """`earlier_threads`, read from GitHub now."""
+    comments, threads, replied = await asyncio.gather(
+        github.posted_comments(repo, number, author=author),
+        github.review_threads(repo, number),
+        github.replied_threads(repo, number, besides=author),
+    )
+    return earlier_threads(comments, threads, replied=replied, kinds=kinds)
 
 
 def blocking_findings(comments: Iterable[PostedComment], block_at: int) -> list[tuple[PostedComment, re.Match[str]]]:

@@ -33,6 +33,7 @@ from autoreviewer.review.pipeline import (
     in_delta,
     lens_prompt,
     normal_title,
+    with_recall,
 )
 from autoreviewer.review.progress import Progress
 from autoreviewer.review.render import has_secret
@@ -65,6 +66,18 @@ class SimplifyRun:
     posted: list[Finding] = field(default_factory=list[Finding])
     dropped_by_code: list[tuple[Suggestion, str]] = field(default_factory=list[tuple[Suggestion, str]])
     dropped_by_checker: list[Suggestion] = field(default_factory=list[Suggestion])
+    """What the checker turned down."""
+    unchecked: list[Suggestion] = field(default_factory=list[Suggestion])
+    """What the checker failed on (it raised): no verdict, so not posted, and not remembered as rejected either."""
+
+    @property
+    def rejected(self) -> list[tuple[Finding, str]]:
+        """What the checker turned down, as findings with why: remembered, so a continued review doesn't propose
+        them again. Code's drops aren't verdicts on the idea (it may come back well-formed), so they're left out."""
+        return [(_finding(suggestion), CHECKER_REJECTED) for suggestion in self.dropped_by_checker]
+
+
+CHECKER_REJECTED = "the checker found it doesn't behave identically or isn't simpler"
 
 
 async def suggest(
@@ -78,10 +91,13 @@ async def suggest(
     publish: Publish | None = None,
     capabilities: Sequence[AbstractCapability[None]] = (),
     deadline: Deadline | None = None,
+    recall: str = "",
+    rejected: list[tuple[Finding, str]] | None = None,
 ) -> list[Finding]:
     """Checked suggestions for the PR's added lines, limited to `paths` if given (e.g. what changed since
     the last review, so each push doesn't repeat the same suggestions). Never raises: suggestions are
-    optional, so any failure here costs only them, never the review."""
+    optional, so any failure here costs only them, never the review. `recall` (pipeline.recall_prompt) tells a
+    continued review what earlier reviews said; what the checker turns down is added to `rejected`."""
     try:
         run = await simplify(
             pr,
@@ -93,7 +109,10 @@ async def suggest(
             capabilities=capabilities,
             sessions=sessions,
             deadline=deadline,
+            recall=recall,
         )
+        if rejected is not None:
+            rejected += run.rejected
         return run.posted
     except Exception:
         logger.warning("simplifications failed; posting none", exc_info=True)
@@ -111,6 +130,7 @@ async def simplify(
     publish: Publish | None = None,
     capabilities: Sequence[AbstractCapability[None]] = (),
     deadline: Deadline | None = None,
+    recall: str = "",
 ) -> SimplifyRun:
     """One unguarded pass with its full accounting (the eval reads it; the bot uses `suggest`). At the
     `deadline`'s checking cutoff it stops: suggestions are optional, so the unchecked ones are just not posted."""
@@ -129,7 +149,9 @@ async def simplify(
                 None
                 if resuming
                 else finder_prompt(
-                    lens_prompt(replace(pr, reviewable=scoped)), messages, delta=pr.since_last_review is not None
+                    with_recall(lens_prompt(replace(pr, reviewable=scoped)), recall),
+                    messages,
+                    delta=pr.since_last_review is not None,
                 ),
                 message_history=messages,
                 workspace=current_workspace(messages),
@@ -183,7 +205,8 @@ async def verify_suggestions(
 
     slots = asyncio.Semaphore(CHECK_CONCURRENCY)
 
-    async def confirmed(suggestion: Suggestion) -> bool:
+    async def confirmed(suggestion: Suggestion) -> bool | None:
+        """The checker's verdict, or None if it failed."""
         async with slots:
             try:
                 watch = progress.watch(f"simplify checker ({suggestion.path}:{suggestion.start_line})")
@@ -201,7 +224,7 @@ async def verify_suggestions(
                 )
             except Exception:  # unchecked means unposted
                 logger.warning("checking a suggestion failed", exc_info=True)
-                return False
+                return None
             progress.note(f"{'kept' if verdict.confirmed else 'dropped'} simplification: {suggestion.title}")
             return verdict.confirmed
 
@@ -209,8 +232,8 @@ async def verify_suggestions(
 
     async def check(suggestion: Suggestion) -> None:
         """Check one suggestion and, if it holds, post it at once."""
-        if not await confirmed(suggestion):
-            result.dropped_by_checker.append(suggestion)
+        if not (verdict := await confirmed(suggestion)):
+            (result.unchecked if verdict is None else result.dropped_by_checker).append(suggestion)
             return
         finding = _finding(suggestion)
         result.posted.append(finding)
