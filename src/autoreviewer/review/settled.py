@@ -30,8 +30,8 @@ GREEN = frozenset({"success", "neutral", "skipped"})
 
 
 def _green(run: CheckRun) -> bool:
-    """Our own check counts too (a repository without CI has only it), but only an approval: its neutral is a
-    partial review, which must not stand in for a green one."""
+    """Prism's own check counts too, since a repository without CI has only it, but only a success counts there. A
+    neutral own check is a partial review, and it does not count as green."""
     if run.status != "completed":
         return False
     return run.conclusion == "success" if run.name == CHECK_NAME else run.conclusion in GREEN
@@ -76,8 +76,8 @@ def settled_check(mode: SettledMode, github: PullRequests, repo: Repo, number: i
             return None
         return (
             "settled: every review thread is resolved and every check run on the last reviewed commit completed "
-            "green (success, neutral or skipped), so this small push gets only the blocking (correctness and "
-            "security) review"
+            "green (success, neutral or skipped; Prism's own check must be success), so this small push gets only "
+            "the blocking (correctness and security) review"
         )
 
     return check
