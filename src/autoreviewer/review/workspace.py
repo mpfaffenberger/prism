@@ -164,11 +164,12 @@ async def diff_since_previous(workspace: Workspace, paths: Iterable[str]) -> str
     wanted = set(paths)
     if not wanted:
         return ""
-    root = workspace.root
-    renamed = parse_changes(await run_git(root, "diff", "--name-status", "-z", *DIFF_ARGS, PREVIOUS, HEAD), "")
+    renamed = await read_changes_since_previous(workspace)
     specs = sorted(wanted | {c.path for c in renamed if c.old_path in wanted})
     # Literal pathspecs: a path is data (it came from a model's finding), never a glob or an option.
-    return await run_git(root, "diff", "-U0", *DIFF_ARGS, PREVIOUS, HEAD, "--", *(f":(literal){p}" for p in specs))
+    return await run_git(
+        workspace.root, "diff", "-U0", *DIFF_ARGS, PREVIOUS, HEAD, "--", *(f":(literal){p}" for p in specs)
+    )
 
 
 async def read_lines_since_previous(workspace: Workspace) -> dict[str, frozenset[int]]:

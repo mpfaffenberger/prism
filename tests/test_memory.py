@@ -15,11 +15,11 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from autoreviewer.github import Comparison, PullRequestState, Repo
 from autoreviewer.review.agents import correctness_agent, verifier_agent
-from autoreviewer.review.job import ReviewDeps, Reviewed, review_and_post, review_change
+from autoreviewer.review.job import CheckResult, ReviewDeps, Reviewed, review_and_post, review_change
 from autoreviewer.review.memory import STARTS_LOG, PriorReview, ReviewMemory, conversation_id
 from autoreviewer.review.pipeline import Outcome
 from autoreviewer.review.schemas import LensReport, Verification
-from autoreviewer.review.workspace import Workspace
+from autoreviewer.review.workspace import GitError, Workspace
 from autoreviewer.web.routing import PullRequestUpdated
 from tests.review_fakes import (
     BOT,
@@ -338,14 +338,18 @@ async def test_carried_findings_say_when_their_code_changed_or_their_file_is_gon
     assert "- notes.py:1 [P1] Greeting is rude (the file has been deleted since)" in prompt
 
 
+@pytest.mark.parametrize(
+    "error",
+    [GitError("git diff failed: out of memory"), ValueError("embedded null byte")],  # e.g. a NUL in a model's path
+    ids=["git", "other"],
+)
 async def test_a_failing_reanchor_diff_carries_the_old_lines(
-    repo: GitRepo, memory: ReviewMemory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    repo: GitRepo, memory: ReviewMemory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
 ) -> None:
     from autoreviewer.review import job
-    from autoreviewer.review.workspace import GitError
 
     async def broken(workspace: Workspace, paths: object) -> str:
-        raise GitError("git diff failed: out of memory")
+        raise error
 
     github, spy = FakeGitHub(repo), LensSpy([finding(5)])
     await review_at(github, repo.head, spy, memory, tmp_path)
@@ -355,6 +359,26 @@ async def test_a_failing_reanchor_diff_carries_the_old_lines(
     assert f"Line numbers refer to `{repo.head[:7]}`" in prompt and "- stats.py:5 [P1] Mean is off by one\n" in prompt
     entry = starts(memory, tmp_path)[-1]
     assert (entry["mode"], entry["carried"]["anchored"]) == ("carried", False)
+
+
+@pytest.mark.parametrize("why", ["nothing to review", "too large"])
+async def test_reviews_that_never_reach_the_models_leave_no_start_line(
+    repo: GitRepo, memory: ReviewMemory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    from autoreviewer.review import job
+
+    if why == "nothing to review":
+        head = add_commit(repo, {"uv.lock": "version = 3\n"}, branch_from=repo.base)  # only a lockfile changes
+    else:
+        monkeypatch.setattr(job, "MAX_CHANGED_LINES", 1)
+        head = repo.head
+    state = PullRequestState(head_sha=head, base_sha=repo.base, state="open", draft=False, title="t", body="")
+    result = await review_change(
+        reader=FakeGitHub(repo), source=LocalSource(repo), agents=LensSpy([]).agents, work_dir=tmp_path,
+        repo=REPO, number=NUMBER, state=state, head_sha=head, memory=memory, lens_version="v1",
+    )  # fmt: skip
+    assert isinstance(result, CheckResult) and result.title.lower().startswith(why)
+    assert not (tmp_path / "steps" / STARTS_LOG).exists()
 
 
 def test_the_start_log_rolls_over(memory: ReviewMemory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

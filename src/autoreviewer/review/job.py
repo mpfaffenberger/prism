@@ -75,7 +75,6 @@ from autoreviewer.review.sessions import RoleSessions
 from autoreviewer.review.settled import SettledCheck, SettledMode, settled_check
 from autoreviewer.review.simplify import SimplifierFactory, suggest
 from autoreviewer.review.workspace import (
-    GitError,
     RepoSource,
     Workspace,
     diff_since_previous,
@@ -785,14 +784,15 @@ async def _carry(workspace: Workspace, prior: PriorReview, reasons: tuple[str, .
     """The last review's findings, moved to this head's lines when its head could be fetched."""
     lists = (prior.findings, prior.unverified, prior.dropped)
     paths = {f["path"] for items in lists for f in items if isinstance(f.get("path"), str)}
+    # The paths are a model's words from an earlier review: whatever they make git or the parser do, losing the
+    # re-anchoring must cost only the re-anchoring, or every later review of the PR would fail on them again.
     try:
         diff = await diff_since_previous(workspace, paths)  # type: ignore[arg-type]
-    except GitError:
+        if diff is not None:
+            return Carried(prior, reasons, *(reanchor(items, diff) for items in lists), anchored=True)
+    except Exception:
         logger.warning("could not re-anchor the last review's findings; carrying their old lines", exc_info=True)
-        diff = None
-    if diff is None:
-        return Carried(prior, reasons, *lists, anchored=False)
-    return Carried(prior, reasons, *(reanchor(items, diff) for items in lists), anchored=True)
+    return Carried(prior, reasons, *lists, anchored=False)
 
 
 def _start_entry(
