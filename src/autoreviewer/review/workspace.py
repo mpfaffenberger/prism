@@ -149,11 +149,11 @@ async def read_changes_since_previous(workspace: Workspace) -> list[ChangedPath]
     return parse_changes(name_status, numstat)
 
 
-async def lines_changed_since_previous(workspace: Workspace) -> dict[str, frozenset[int]] | None:
-    """The new-file lines each file added or changed between the last reviewed head and this one; None if not
-    resuming one."""
+async def read_lines_since_previous(workspace: Workspace) -> dict[str, frozenset[int]]:
+    """The new-file lines each file added or changed between the last reviewed head and this one: the lines
+    diff_since_last_review marks with "+" (empty if not resuming)."""
     if workspace.previous is None:
-        return None
+        return {}
     patches = split_git_diff(await run_git(workspace.root, "diff", "-U0", *DIFF_ARGS, PREVIOUS, HEAD))
     return {path: added_lines(patch) for path, patch in patches.items()}
 

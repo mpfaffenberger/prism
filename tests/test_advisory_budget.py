@@ -19,7 +19,6 @@ from autoreviewer.review.memory import ReviewMemory
 from autoreviewer.review.pipeline import Outcome
 from autoreviewer.review.posting import Publisher, fingerprint, inline_comment
 from autoreviewer.review.schemas import AdvisoryFinding, AdvisoryReport, Finding, Verification
-from autoreviewer.review.workspace import fetch, lines_changed_since_previous
 from autoreviewer.web.config import DEFAULT_ADVISORY_BUDGET, Settings, advisory_budget_from
 from autoreviewer.web.routing import PullRequestUpdated
 from tests.review_fakes import BOT, FakeGitHub, GitRepo, LocalSource, add_commit, git, job_deps
@@ -155,14 +154,6 @@ async def test_load_gate_limits_advice_to_p0_p1_when_github_cant_be_read(repo: G
     assert not gate.admit(advice(2, priority=1))  # the budget still holds
 
 
-async def test_lines_changed_since_previous(repo: GitRepo, tmp_path: Path) -> None:
-    head = add_commit(repo, {"stats.py": "def average(xs):\n    return 0\n", "new.py": "a = 1\nb = 2\n"})
-    workspace = await fetch(tmp_path / "w", url=repo.url, head=head, base=repo.base, previous=repo.head)
-    assert await lines_changed_since_previous(workspace) == {"stats.py": frozenset({2}), "new.py": frozenset({1, 2})}
-    fresh = await fetch(tmp_path / "f", url=repo.url, head=head, base=repo.base)
-    assert await lines_changed_since_previous(fresh) is None
-
-
 def test_the_budget_setting() -> None:
     assert advisory_budget_from({}) == DEFAULT_ADVISORY_BUDGET == 10
     assert advisory_budget_from({"PRISM_ADVISORY_BUDGET": " 4 "}) == 4
@@ -271,6 +262,20 @@ async def test_a_later_push_posts_advice_only_on_lines_it_changed(tmp_path: Path
     await review_and_post(deps, PullRequestUpdated(1, "o", "r", 7, head))
     new = [c["comment"].line for c in github.review_comments if c["commit_sha"] == head]
     assert new == [8]  # 1 and 2 are already on the PR; 5 and 6 are old code, after the first round
+
+
+async def test_a_later_round_that_cant_continue_posts_only_urgent_advice(tmp_path: Path) -> None:
+    """No continued review (here: no memory; in production, a force-push or a new prompt): what changed since the
+    last review can't be told, so after the first round only P0/P1 advice is posted."""
+    repo = _repo(tmp_path)
+    github = FakeGitHub(repo)
+    await review_and_post(_deps(github, tmp_path, [1], budget=10), PullRequestUpdated(1, "o", "r", 7, repo.head))
+    head = add_commit(repo, {"a.py": "".join(f"v{i} = {i * (10 if i == 8 else 1)}\n" for i in range(1, 9))})
+    github.repo = GitRepo(repo.path, repo.base, head)
+    deps = replace(_deps(github, tmp_path, [8], budget=10), memory=None)
+    await review_and_post(deps, PullRequestUpdated(1, "o", "r", 7, head))
+    assert [c for c in github.review_comments if c["commit_sha"] == head] == []
+    assert github.reviews[-1]["comments"] == []
 
 
 async def test_the_budget_never_holds_back_blocking_findings(repo: GitRepo, tmp_path: Path) -> None:

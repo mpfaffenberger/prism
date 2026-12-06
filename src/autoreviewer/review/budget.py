@@ -6,7 +6,9 @@ many again. On top of it, over a PR's whole life:
 - each advisory category posts at most `budget` findings, counted from the bot's own finding comments on the PR
   (their marker records the kind). `budget` is PRISM_ADVISORY_BUDGET (web/config.py, 10 by default);
 - after the first round (the bot has reviewed another commit of the PR), an advisory finding is posted only if it is
-  P0/P1 or on a line the latest push changed. If what that push changed can't be told, only P0/P1 pass.
+  P0/P1 or on a line changed since the last review. If that can't be told (no continued review), only P0/P1 pass.
+  On a continued review, the advisory lenses already drop findings off those lines before verifying them
+  (pipeline.in_delta, #78); this gate also covers the rounds that can't continue, and the lifetime budget.
 
 Blocking kinds (correctness, security, types) are never held back. Decided by code, never by a model.
 """

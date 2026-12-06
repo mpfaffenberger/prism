@@ -501,7 +501,7 @@ async def test_low_confidence_findings_never_reach_the_verifier(workspace: Works
     outcome = await review(await pr_text(workspace), lens, verifier)
     assert asked == [5]
     assert [f.line for f in outcome.low_confidence] == [3] and not outcome.rejected
-    assert "dropped by verification" not in _summary(outcome).summary
+    assert "were dropped" not in _summary(outcome).summary
 
 
 async def test_dedupe_keeps_the_most_urgent_finding_on_a_line(workspace: Workspace) -> None:

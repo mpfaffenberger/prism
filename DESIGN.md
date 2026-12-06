@@ -165,7 +165,8 @@ look-alikes that behave differently, not a second copy with no helper yet (the r
 files, and not unused imports or other leftovers (linters and the correctness lens cover those).
 `prompts/dry_verifier.md` checks the existing thing is real and covers this use, edge cases included.
 DRY findings never block (`ADVISORY_KINDS`), at most 5 (`MAX_DRY_POSTED`) are verified and posted per review,
-the lens's best 5 by its own ranking (counting only findings past the free filters), and a continued review only looks at files changed since the last one.
+the lens's best 5 by its own ranking (counting only findings past the free filters), and a continued review only looks at
+the lines changed since the last one (see "Continued reviews" below).
 `PRISM_DRY=false` turns it off.
 
 **The PR's advisory budget** (`review/budget.py`, #79). A cap per review let every push add that many advisory
@@ -173,14 +174,15 @@ findings again: PR #65's rounds added 6, then 11, 18 and 19 new threads, 41 of i
 was resolved. On top of the per-review caps, each advisory category (DRY, docs, tests, simplify, lint) posts at most
 `PRISM_ADVISORY_BUDGET` (10) findings over the PR's life, counted from the bot's finding comments on the PR (their
 marker records the kind); `off` removes the lifetime cap. After the first round (the bot has reviewed another commit
-of the PR), an advisory finding is posted only if it is P0/P1 or on a line the latest push changed (`git diff
-previous head`); when that can't be told (no previous review to continue, or GitHub unreadable), only P0/P1 pass.
+of the PR), an advisory finding is posted only if it is P0/P1 or on a line changed since the last review (the
+continued review's delta); when that can't be told (no review to continue, or GitHub unreadable), only P0/P1 pass.
+On a continued review the advisory lenses already drop advice off those lines before verifying it (`in_delta`).
 The gate applies where findings are posted, early comments and the verdict alike; a held-back finding still counts
 as reported (so it never makes an old thread look fixed), and the check summary says how many were held back.
 Blocking kinds are never held back.
 
 **Docs and tests lenses** (Nov 18, off until their evals are in: `PRISM_DOCS`, `PRISM_TESTS`). Both
-are advisory like DRY: never block, at most `MAX_ADVISORY_POSTED` (5) each, only files changed since the last
+are advisory like DRY: never block, at most `MAX_ADVISORY_POSTED` (5) each, only lines changed since the last
 review when continuing. Both are found by DeepSeek and checked by Qwen, the other model. Kimi K3.1 Pro checked
 them for a day (Nov 18-19) and was dropped when its hosted quota ran out twice.
 - *docs*: text the change makes untrue: docstrings, comments, docs, config comments and documented settings,
@@ -217,8 +219,18 @@ worth keeping is adapted from pstack's comment-sicko. It runs alongside the corr
    block**, at any `PRISM_BLOCK_AT_PRIORITY`, and the review summary says how much of the added
    code they cut. A failure anywhere costs only the suggestions. `PRISM_SIMPLIFY=false` turns it off.
 
-When a review continues on new commits, only files changed since the last review are considered, so
+When a review continues on new commits, only lines changed since the last review are considered, so
 pushes don't repeat the same suggestions.
+
+**Continued reviews: advice covers only what changed since.** The blocking reviewer (correctness and
+security) continues its conversation and re-reads every file changed since its last review in full. The
+advisory lenses (DRY, docs, tests, simplify, or the focused advisory agent) have no memory of what they
+said. On a continued review they get only the new-file lines each file changed since the last reviewed
+head, `PullRequestText.since_last_review` (the "+" lines of `diff_since_last_review`). The prompt names
+those line ranges. `pipeline.in_delta` then drops any advisory finding that lands on none of them, and
+any suggestion that touches a line outside them, before a verifier sees it. Without this, a one-line fix
+would reopen the rest of that file's diff to advice the last review already gave, and the thread count
+would grow on every push.
 
 Measured with `python -m evals.simplify` (real functions from this repo, deliberately bloated; every
 posted suggestion is applied and the full test suite run on the result). v1, 2026-11-17: **26 of 28

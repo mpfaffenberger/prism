@@ -30,6 +30,7 @@ from autoreviewer.review.pipeline import (
     check_candidate,
     current_workspace,
     finder_prompt,
+    in_delta,
     lens_prompt,
     normal_title,
 )
@@ -125,7 +126,11 @@ async def simplify(
             "simplify",
             propose,
             lambda messages, resuming, recorders: propose.run(
-                None if resuming else finder_prompt(lens_prompt(replace(pr, reviewable=scoped)), messages),
+                None
+                if resuming
+                else finder_prompt(
+                    lens_prompt(replace(pr, reviewable=scoped)), messages, delta=pr.since_last_review is not None
+                ),
                 message_history=messages,
                 workspace=current_workspace(messages),
                 usage_limits=LENS_LIMITS,
@@ -235,6 +240,8 @@ def _invalid(
         return "bad line range"
     if not set(range(start, end + 1)) <= added_lines(pr.patches.get(suggestion.path, "")):
         return "touches lines this PR didn't add"
+    if not all(in_delta(pr, suggestion.path, line, line) for line in range(start, end + 1)):
+        return "touches lines that didn't change since the last review"
     if any(s.path == suggestion.path and s.start_line <= end and start <= s.end_line for s in accepted):
         return "overlaps another suggestion"
     if has_secret(suggestion.replacement):

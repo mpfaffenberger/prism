@@ -67,9 +67,9 @@ from autoreviewer.review.simplify import SimplifierFactory, suggest
 from autoreviewer.review.workspace import (
     RepoSource,
     Workspace,
-    lines_changed_since_previous,
     read_changes,
     read_changes_since_previous,
+    read_lines_since_previous,
 )
 from autoreviewer.web.config import DEFAULT_ADVISORY_BUDGET
 from autoreviewer.web.routing import PullRequestUpdated, ThreadReply
@@ -122,7 +122,8 @@ class Lens:
     """Verify and post at most this many of its findings: advice should stay short."""
     whole_pr: bool = True
     """On a continued review: the whole PR again (required for a lens that blocks, or a finding from an
-    earlier commit would quietly stop blocking), or only files changed since the last review."""
+    earlier commit would quietly stop blocking), or only files changed since the last review (and for an advisory
+    lens, only the lines changed since: PullRequestText.since_last_review)."""
 
 
 async def _run_lens(
@@ -476,9 +477,6 @@ async def review_change(
             repo, head=head_sha, base=base, dest=Path(scratch) / "repo", previous=prior.head_sha if prior else None
         )
         changes, patches = await read_changes(workspace)
-        if advisory_gate is not None and advisory_gate.later_round:
-            # Which lines the latest push changed: after the first round, advisory findings elsewhere wait (#79).
-            advisory_gate.fresh = await lines_changed_since_previous(workspace)
         selection = select(changes)
         if not selection.reviewable:
             return CheckResult(
@@ -490,12 +488,17 @@ async def review_change(
                 f"{selection.changed_lines} changed lines; the limit is {MAX_CHANGED_LINES}.",
                 "neutral",
             )
-        continuation = None
+        continuation, delta = None, None
         if prior is not None and memory is not None:
             history = await memory.history(conversation, prior)
             if history:
                 changed_since = await read_changes_since_previous(workspace)
                 continuation = Continuation(prior, history, head_sha, changed_since)
+                delta = await read_lines_since_previous(workspace)
+        if advisory_gate is not None:
+            # After the first round, advice needs P0/P1 or a line changed since the last review (#79). Without a
+            # continued review, what changed since can't be told (None): only P0/P1 pass.
+            advisory_gate.fresh = delta
         persistence, run_id = memory.persistence(conversation) if memory else (None, "")
         try:
             unchecked: set[str] = set()
@@ -506,9 +509,11 @@ async def review_change(
             linted, lint_ran, unchecked = [], False, set()
         pr = PullRequestText(state.title, state.body, selection.reviewable, selection.skipped, patches)
         progress = progress or Progress()
-        # Continuing: only files changed since the last review, so each push doesn't repeat suggestions.
+        # Continuing: only files changed since the last review, so each push doesn't repeat suggestions. Advice is
+        # limited further, to the lines changed since: a fix in a file mustn't reopen the rest of its diff to advice
+        # the last review gave already. Only the blocking reviewer re-reads those files in full.
         scope = {change.path for change in continuation.changed_since} if continuation else None
-        adv_target = pr if scope is None else _only(pr, scope)
+        adv_target = pr if scope is None else replace(_only(pr, scope), since_last_review=delta)
         advisory_spec = advisory(workspace) if advisory is not None and adv_target.reviewable else None
         # Each agent survives the others' failures: one model error costs that pass, not the review.
         async with asyncio.TaskGroup() as lenses_group:
@@ -594,13 +599,18 @@ async def review_change(
                             sessions=sessions,
                             deadline=deadline,
                         ),
+                        # Continuing, it read only the lines changed since, yet covers these files: a thread is
+                        # settled only once its line changed (outdated), so the code now there is in that delta.
                         [change.path for change in adv_target.reviewable],
                         label="advisory",
                     )
                 )
             extra = []
             for spec in lenses:
-                target = pr if spec.whole_pr or scope is None else _only(pr, scope)
+                if spec.whole_pr or scope is None:
+                    target = pr
+                else:  # a lens that can block re-reads the changed files in full; advice only the changed lines
+                    target = adv_target if spec.kind in ADVISORY_KINDS else _only(pr, scope)
                 if target.reviewable:
                     run = _run_lens(
                         spec,
@@ -618,7 +628,7 @@ async def review_change(
             if simplifier is not None:
                 simplify_task = lenses_group.create_task(
                     suggest(
-                        pr,
+                        adv_target,
                         simplifier(workspace),
                         workspace.root,
                         progress,
@@ -903,7 +913,7 @@ def _summary(outcome: Outcome) -> CheckResult:
     if held := outcome.held_back:
         notes += f" {len(held)} advisory finding(s) held back by the PR's advisory budget."
     if outcome.rejected:
-        notes += f" {len(outcome.rejected)} candidate finding(s) were dropped by verification."
+        notes += f" {len(outcome.rejected)} candidate finding(s) were dropped by verification or as out of scope."
     if unchecked := outcome.unchecked:
         notes += f" The time limit left {len(unchecked)} candidate finding(s) unchecked."
     if failed := outcome.verifier_failed:
