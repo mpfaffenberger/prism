@@ -13,7 +13,7 @@ import asyncio
 import base64
 import os
 import signal
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -51,7 +51,7 @@ class Workspace:
     base: str
     head: str
     previous: str | None = None
-    """The head the last review saw, when this review continues it."""
+    """The head the last review saw, when there was one and it could still be fetched."""
 
 
 class RepoSource(Protocol):
@@ -117,11 +117,17 @@ async def fetch(
             "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
             "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {header}",
         }
-    commits = list(dict.fromkeys(c for c in (head, base, previous) if c))  # unique, order kept
+    commits = list(dict.fromkeys(c for c in (head, base) if c))  # unique, order kept
     await run_git(dest, "fetch", "-q", "--depth=1", "--no-tags", url, *commits, env=auth)
     await run_git(dest, "checkout", "-q", "--detach", head)
     await run_git(dest, "branch", "-q", "-f", BASE, base)
     await run_git(dest, "branch", "-q", "-f", HEAD, head)
+    if previous and previous not in commits:
+        # Best effort: after a force-push the last reviewed head may be gone, which costs only what it would add.
+        try:
+            await run_git(dest, "fetch", "-q", "--depth=1", "--no-tags", url, previous, env=auth)
+        except GitError:
+            previous = None
     if previous:
         await run_git(dest, "branch", "-q", "-f", PREVIOUS, previous)
     return Workspace(root=dest, base=base, head=head, previous=previous)
@@ -147,6 +153,21 @@ async def read_changes_since_previous(workspace: Workspace) -> list[ChangedPath]
     name_status = await run_git(root, "diff", "--name-status", "-z", *DIFF_ARGS, PREVIOUS, HEAD)
     numstat = await run_git(root, "diff", "--numstat", "-z", *DIFF_ARGS, PREVIOUS, HEAD)
     return parse_changes(name_status, numstat)
+
+
+async def diff_since_previous(workspace: Workspace, paths: Iterable[str]) -> str | None:
+    """`git diff -U0 -M` from the last reviewed head to this one, over `paths` and wherever they were renamed to
+    (for `diff.reanchor`); None without a previous head."""
+    if workspace.previous is None:
+        return None
+    wanted = set(paths)
+    if not wanted:
+        return ""
+    root = workspace.root
+    renamed = parse_changes(await run_git(root, "diff", "--name-status", "-z", *DIFF_ARGS, PREVIOUS, HEAD), "")
+    specs = sorted(wanted | {c.path for c in renamed if c.old_path in wanted})
+    # Literal pathspecs: a path is data (it came from a model's finding), never a glob or an option.
+    return await run_git(root, "diff", "-U0", *DIFF_ARGS, PREVIOUS, HEAD, "--", *(f":(literal){p}" for p in specs))
 
 
 class GitHubSource:

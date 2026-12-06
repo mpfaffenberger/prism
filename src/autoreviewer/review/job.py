@@ -15,6 +15,7 @@ import tempfile
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 from pydantic_ai import Agent
@@ -31,12 +32,20 @@ from autoreviewer.github import (
 )
 from autoreviewer.review.checkpoints import TurnCheckpoints
 from autoreviewer.review.deadline import DEFAULT_SOFT_S, MAX_REVIEW_S, Deadline, checking_cutoff
-from autoreviewer.review.diff import MAX_CHANGED_LINES, added_lines, select
+from autoreviewer.review.diff import MAX_CHANGED_LINES, added_lines, reanchor, select
 from autoreviewer.review.lint import LINT_KINDS, MAX_LINT_FINDINGS, LintError, lint_findings
 from autoreviewer.review.memory import PriorReview, ReviewMemory, conversation_id
 from autoreviewer.review.pipeline import (
+    ANCESTRY_UNKNOWN,
+    BASE_MOVED,
     BLOCK_AT_PRIORITY,
+    FORCE_PUSH,
     MAX_FINDINGS,
+    NO_HISTORY,
+    NO_PRIOR,
+    SAME_HEAD,
+    VERSION_CHANGED,
+    Carried,
     CheckAgent,
     Continuation,
     Outcome,
@@ -63,7 +72,14 @@ from autoreviewer.review.schemas import (
 )
 from autoreviewer.review.sessions import RoleSessions
 from autoreviewer.review.simplify import SimplifierFactory, suggest
-from autoreviewer.review.workspace import RepoSource, Workspace, read_changes, read_changes_since_previous
+from autoreviewer.review.workspace import (
+    GitError,
+    RepoSource,
+    Workspace,
+    diff_since_previous,
+    read_changes,
+    read_changes_since_previous,
+)
 from autoreviewer.web.routing import PullRequestUpdated, ThreadReply
 
 logger = logging.getLogger("autoreviewer.job")
@@ -422,10 +438,13 @@ async def review_change(
     """Review one PR head: check it out, find what changed, run lens and verifier.
 
     With `memory`, a head that adds commits on top of the last reviewed one continues that review's
-    conversation; anything else (first review, force-push, moved merge-base, changed prompt or model)
-    starts fresh. Returns the findings (plus what to remember, which the caller saves only once it knows
-    the PR is still open), or a CheckResult when there is nothing to review or it is too large. Shared
-    by the bot's job (which then posts) and on-demand reviews (which print).
+    conversation. A moved merge-base, a force-push or a changed prompt or model starts a new conversation,
+    but carries the last review's findings (re-anchored to this head) into it; only a first review, or the
+    same head again, starts from nothing. How each review started is logged (memory.STARTS_LOG).
+
+    Returns the findings (plus what to remember, which the caller saves only once it knows the PR is
+    still open), or a CheckResult when there is nothing to review or it is too large. Shared by the bot's
+    job (which then posts) and on-demand reviews (which print).
     """
     base = (await reader.compare(repo, state.base_sha, head_sha)).merge_base
     conversation = conversation_id(repo, number)
@@ -458,7 +477,8 @@ async def review_change(
     # Overflow may reuse its own sessions but must neither read nor overwrite the primary continuation index.
     if session_namespace != "primary":
         memory = None
-    prior = await _resumable(memory, reader, repo, conversation, base=base, head_sha=head_sha, version=lens_version)
+    start = await _start(memory, reader, repo, conversation, base=base, head_sha=head_sha, version=lens_version)
+    prior, reasons = start.prior, start.reasons
 
     with tempfile.TemporaryDirectory(prefix="review-", dir=work_dir) as scratch:
         workspace = await source.checkout(
@@ -476,12 +496,20 @@ async def review_change(
                 f"{selection.changed_lines} changed lines; the limit is {MAX_CHANGED_LINES}.",
                 "neutral",
             )
-        continuation = None
+        continuation: Continuation | None = None
+        carried: Carried | None = None
         if prior is not None and memory is not None:
-            history = await memory.history(conversation, prior)
+            history = await memory.history(conversation, prior) if start.resume and workspace.previous else []
             if history:
                 changed_since = await read_changes_since_previous(workspace)
                 continuation = Continuation(prior, history, head_sha, changed_since)
+            else:
+                reasons = reasons or (NO_HISTORY,)
+                carried = await _carry(workspace, prior, reasons)
+                # A new conversation has no "last review" of its own to diff against: no diff_since_last_review.
+                workspace = replace(workspace, previous=None)
+        if memory is not None:
+            memory.log_start(_start_entry(conversation, head_sha, base, attempt, prior, reasons, continuation, carried))
         persistence, run_id = memory.persistence(conversation) if memory else (None, "")
         try:
             unchecked: set[str] = set()
@@ -515,6 +543,7 @@ async def review_change(
                             blocking_spec.verifiers,
                             instructions=blocking_instr,
                             continuation=continuation,
+                            carried=carried,
                             sessions=sessions,
                             lens_capabilities=[
                                 *([persistence] if persistence else ()),
@@ -543,6 +572,7 @@ async def review_change(
                             lens,
                             verifier,
                             continuation=continuation,
+                            carried=carried,
                             sessions=sessions,
                             lens_capabilities=[
                                 *([persistence] if persistence else ()),
@@ -633,7 +663,15 @@ async def review_change(
         for suggestion in suggestions:
             place(outcome, suggestion, patches.get(suggestion.path, ""))
     logger.info(
-        "%s at %s: %s", conversation, head_sha[:7], "continued the last review" if continuation else "fresh review"
+        "%s at %s: %s%s",
+        conversation,
+        head_sha[:7],
+        "continued the last review"
+        if continuation
+        else "carried the last review's findings"
+        if carried
+        else "fresh review",
+        f" ({', '.join(reasons)})" if reasons and not continuation else "",
     )
     blocking_lenses = {
         "blocking" if blocking is not None else "reviewer",
@@ -666,7 +704,17 @@ async def review_change(
     return Reviewed(outcome, remember, sessions)
 
 
-async def _resumable(
+@dataclass(frozen=True)
+class _Start:
+    prior: PriorReview | None
+    """The last review, if this one builds on it (continues its conversation, or carries its findings)."""
+    resume: bool
+    """Whether its conversation can be continued: this head only adds commits, same merge-base and version."""
+    reasons: tuple[str, ...]
+    """Why not (empty when it can)."""
+
+
+async def _start(
     memory: ReviewMemory | None,
     reader: PullRequestReader,
     repo: Repo,
@@ -675,18 +723,74 @@ async def _resumable(
     base: str,
     head_sha: str,
     version: str,
-) -> PriorReview | None:
-    """The last review, if this head simply adds commits on top of what it saw. Otherwise None."""
+) -> _Start:
+    """How this review relates to the last one. Every reason that applies is named, so they can be counted."""
     if memory is None or (prior := memory.last(conversation)) is None:
-        return None
-    if prior.version != version or prior.base_sha != base or prior.head_sha == head_sha:
-        return None  # another prompt/model, a moved merge-base, or the same head again: start fresh
+        return _Start(None, False, (NO_PRIOR,))
+    if prior.head_sha == head_sha:
+        return _Start(None, False, (SAME_HEAD,))  # asked again without a push: a fresh attempt
+    reasons: list[str] = []
+    if prior.version != version:
+        reasons.append(VERSION_CHANGED)  # the old conversation came from another prompt/model
+    if prior.base_sha != base:
+        reasons.append(BASE_MOVED)  # its tool results describe a diff against another base
     try:
         if not await adds_to(reader, repo, prior.head_sha, head_sha):
-            return None  # force-push, rebase, or reset: the old conversation describes code that's gone
+            reasons.append(FORCE_PUSH)  # force-push, rebase, or reset: it describes code that's gone
     except CommitNotFound:
-        return None  # the reviewed head is gone (force-pushed away, then garbage-collected)
-    return prior
+        reasons.append(FORCE_PUSH)  # the reviewed head is gone (force-pushed away, then garbage-collected)
+    except Exception:
+        logger.warning("cannot compare %s with the last reviewed head; not continuing", conversation, exc_info=True)
+        reasons.append(ANCESTRY_UNKNOWN)
+    return _Start(prior, not reasons, tuple(reasons))
+
+
+async def _carry(workspace: Workspace, prior: PriorReview, reasons: tuple[str, ...]) -> Carried:
+    """The last review's findings, moved to this head's lines when its head could be fetched."""
+    lists = (prior.findings, prior.unverified, prior.dropped)
+    paths = {f["path"] for items in lists for f in items if isinstance(f.get("path"), str)}
+    try:
+        diff = await diff_since_previous(workspace, paths)  # type: ignore[arg-type]
+    except GitError:
+        logger.warning("could not re-anchor the last review's findings; carrying their old lines", exc_info=True)
+        diff = None
+    if diff is None:
+        return Carried(prior, reasons, *lists, anchored=False)
+    return Carried(prior, reasons, *(reanchor(items, diff) for items in lists), anchored=True)
+
+
+def _start_entry(
+    conversation: str,
+    head_sha: str,
+    base: str,
+    attempt: str | None,
+    prior: PriorReview | None,
+    reasons: tuple[str, ...],
+    continuation: Continuation | None,
+    carried: Carried | None,
+) -> dict[str, object]:
+    """One line of the start log: enough to count how often, and why, reviews lose the last one's context."""
+    return {
+        "at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "conversation": conversation,
+        "head": head_sha,
+        "base": base,
+        "attempt": attempt,  # a recovered attempt logs again under the same id
+        "mode": "continued" if continuation else "carried" if carried else "fresh",
+        "reasons": [] if continuation else list(reasons),
+        "prior_head": prior.head_sha if prior else None,
+        "prior_base": prior.base_sha if prior else None,
+        "carried": (
+            {
+                "findings": len(carried.findings),
+                "unverified": len(carried.unverified),
+                "dropped": len(carried.dropped),
+                "anchored": carried.anchored,
+            }
+            if carried
+            else None
+        ),
+    }
 
 
 def _prior_review(

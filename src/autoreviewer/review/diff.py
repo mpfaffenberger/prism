@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatch
 
@@ -137,3 +137,85 @@ def annotate_git_diff(text: str) -> str:
             continue
         out.append(f"       {raw}")
     return "\n".join(out)
+
+
+_OLD_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+@dataclass(frozen=True)
+class _Moved:
+    path: str | None
+    """Where the file is now; None if it was deleted."""
+    hunks: tuple[tuple[int, int, int, int], ...]
+    """(old start, old count, new start, new count) per hunk, in order."""
+
+
+def _moves(diff: str) -> dict[str, _Moved]:
+    """{old path: where it went} for each file a `git diff -U0 -M` touched. Files it doesn't name didn't change."""
+    moved: dict[str, _Moved] = {}
+    old: str | None = None
+    new: str | None = None
+    deleted = False
+    hunks: list[tuple[int, int, int, int]] = []
+
+    def flush() -> None:
+        if old is not None:
+            moved[old] = _Moved(None if deleted else new or old, tuple(hunks))
+
+    for raw in diff.splitlines():
+        if raw.startswith("diff --git "):
+            flush()
+            old, new, deleted, hunks = None, None, False, []
+        elif raw.startswith("rename from "):
+            old = raw.removeprefix("rename from ")
+        elif raw.startswith("rename to "):
+            new = raw.removeprefix("rename to ")
+        elif raw.startswith("deleted file mode"):
+            deleted = True
+        elif raw.startswith("--- a/"):
+            old = raw.removeprefix("--- a/")
+        elif raw.startswith("+++ b/"):
+            new = raw.removeprefix("+++ b/")
+        elif match := _OLD_HUNK.match(raw):
+            a, b, c, d = match.groups()
+            hunks.append((int(a), 1 if b is None else int(b), int(c), 1 if d is None else int(d)))
+    flush()
+    return moved
+
+
+def _new_line(line: int, hunks: Sequence[tuple[int, int, int, int]]) -> tuple[int, bool]:
+    """Where old line `line` is in the new file, and whether the code on it changed."""
+    shift = 0
+    for a, b, c, d in hunks:
+        if b == 0:  # lines inserted after old line `a`
+            if line <= a:
+                break
+            shift += d
+            continue
+        if line < a:
+            break
+        if line < a + b:  # this line was rewritten or removed: anchor to where its replacement starts
+            return max(c, 1), True
+        shift += d - b
+    return line + shift, False
+
+
+def reanchor(findings: Sequence[Mapping[str, object]], diff: str) -> list[dict[str, object]]:
+    """Move each finding (path, line, ...) from the previous head to the new one through `diff`, the output of
+    `git diff -U0 -M previous head`. Each comes back with `was` (its old "path:line", when that moved) and
+    `since` ("changed": the code on that line changed; "deleted": the file is gone; "" otherwise)."""
+    moves = _moves(diff)
+    anchored: list[dict[str, object]] = []
+    for finding in findings:
+        path, line = finding.get("path"), finding.get("line")
+        moved = moves.get(path) if isinstance(path, str) else None
+        if moved is None or not isinstance(line, int):
+            anchored.append({**finding, "was": "", "since": ""})
+            continue
+        if moved.path is None:
+            anchored.append({**finding, "was": "", "since": "deleted"})
+            continue
+        new, changed = _new_line(line, moved.hunks)
+        was = f"{path}:{line}" if (moved.path, new) != (path, line) else ""
+        anchored.append({**finding, "path": moved.path, "line": new, "was": was, "since": "changed" if changed else ""})
+    return anchored

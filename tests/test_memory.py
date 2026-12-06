@@ -1,4 +1,5 @@
-"""Review memory: a new commit continues the last review; anything else starts fresh."""
+"""Review memory: a new commit continues the last review; a moved base, a rewritten history or a new prompt or
+model starts a new conversation that carries the last review's findings; a first review starts from nothing."""
 
 from __future__ import annotations
 
@@ -15,12 +16,21 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from autoreviewer.github import PullRequestState, Repo
 from autoreviewer.review.agents import correctness_agent, verifier_agent
 from autoreviewer.review.job import ReviewDeps, Reviewed, review_and_post, review_change
-from autoreviewer.review.memory import PriorReview, ReviewMemory, conversation_id
+from autoreviewer.review.memory import STARTS_LOG, PriorReview, ReviewMemory, conversation_id
 from autoreviewer.review.pipeline import Outcome
 from autoreviewer.review.schemas import LensReport, Verification
 from autoreviewer.review.workspace import Workspace
 from autoreviewer.web.routing import PullRequestUpdated
-from tests.review_fakes import BOT, FakeGitHub, GitRepo, LocalSource, add_commit, finding, verifier_model
+from tests.review_fakes import (
+    BOT,
+    HEAD_SOURCE,
+    FakeGitHub,
+    GitRepo,
+    LocalSource,
+    add_commit,
+    finding,
+    verifier_model,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -121,42 +131,118 @@ async def test_the_tool_shows_only_what_changed_since_the_last_review(
     assert "notes.py" not in await tool.function()  # type: ignore[misc]  # unchanged since: not shown
 
 
-@pytest.mark.parametrize("why", ["force-push", "another version", "same head again"])
-async def test_anything_but_new_commits_starts_fresh(
+def starts(memory: ReviewMemory, tmp_path: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in (tmp_path / "steps" / STARTS_LOG).read_text().splitlines()]
+
+
+def pr_files(tmp_path: Path) -> list[Path]:
+    """What's stored about PRs: everything but the start log, which outlives them."""
+    steps = tmp_path / "steps"
+    return [path for path in steps.iterdir() if path.name != STARTS_LOG] if steps.exists() else []
+
+
+async def test_a_new_commit_is_logged_as_continued(repo: GitRepo, memory: ReviewMemory, tmp_path: Path) -> None:
+    github, spy = FakeGitHub(repo), LensSpy([finding(5)])
+    await review_at(github, repo.head, spy, memory, tmp_path)
+    new_head = add_commit(repo, {"stats.py": FIXED})
+    await review_at(github, new_head, spy, memory, tmp_path)
+    first, second = starts(memory, tmp_path)
+    assert (first["mode"], first["reasons"], first["prior_head"]) == ("fresh", ["no prior review"], None)
+    assert (second["mode"], second["reasons"], second["prior_head"]) == ("continued", [], repo.head)
+    assert second["head"] == new_head and second["carried"] is None
+
+
+async def test_the_same_head_again_starts_from_nothing(repo: GitRepo, memory: ReviewMemory, tmp_path: Path) -> None:
+    """Asking again without a push is a fresh attempt."""
+    github, spy = FakeGitHub(repo), LensSpy([finding(5)])
+    await review_at(github, repo.head, spy, memory, tmp_path)
+    await review_at(github, repo.head, spy, memory, tmp_path)
+    assert len(spy.runs[-1]["prompts"]) == 1 and "earlier review" not in spy.runs[-1]["prompts"][0]
+    assert starts(memory, tmp_path)[-1]["mode"] == "fresh" and starts(memory, tmp_path)[-1]["reasons"] == ["same head"]
+
+
+@pytest.mark.parametrize("why", ["force-push", "another version"])
+async def test_a_rewritten_history_or_new_version_carries_the_findings(
     repo: GitRepo, memory: ReviewMemory, tmp_path: Path, why: str
 ) -> None:
-    github, spy = FakeGitHub(repo), LensSpy([])
+    github, spy = FakeGitHub(repo), LensSpy([finding(5)])
     await review_at(github, repo.head, spy, memory, tmp_path)
     if why == "force-push":
-        rewritten = "def average(xs):\n    return sum(xs) / len(xs)\n"
-        head = add_commit(repo, {"stats.py": rewritten}, branch_from=repo.base)  # no longer contains the old head
+        rewritten = "# rewritten\n\n" + HEAD_SOURCE  # the same bug, two lines down, on a history without the old head
+        head = add_commit(repo, {"stats.py": rewritten}, branch_from=repo.base)
         await review_at(github, head, spy, memory, tmp_path)
-    elif why == "another version":
-        await review_at(github, add_commit(repo, {"stats.py": FIXED}), spy, memory, tmp_path, version="v2")
+        reasons, line = ["force-push"], "- stats.py:7 [P1] Mean is off by one (was stats.py:5)"
     else:
-        await review_at(github, repo.head, spy, memory, tmp_path)
-    assert len(spy.runs[-1]["prompts"]) == 1 and "New commits" not in spy.runs[-1]["prompts"][0]
+        await review_at(github, add_commit(repo, {"notes.py": "X = 1\n"}), spy, memory, tmp_path, version="v2")
+        reasons, line = ["version changed"], "- stats.py:5 [P1] Mean is off by one\n"
+
+    prompts = spy.runs[-1]["prompts"]
+    assert len(prompts) == 1 and "New commits" not in prompts[0]  # a new conversation...
+    assert "# An earlier review of this pull request" in prompts[0]  # ...that starts from what the last one knew
+    assert f"An earlier review saw `{repo.head[:7]}`" in prompts[0] and line in prompts[0]
+    assert "diff_since_last_review" not in spy.runs[-1]["tools"]  # no "last review" in this conversation
+    entry = starts(memory, tmp_path)[-1]
+    assert (entry["mode"], entry["reasons"], entry["prior_head"]) == ("carried", reasons, repo.head)
+    assert entry["carried"] == {"findings": 1, "unverified": 0, "dropped": 0, "anchored": True}
 
 
-async def test_a_moved_merge_base_starts_fresh(repo: GitRepo, memory: ReviewMemory, tmp_path: Path) -> None:
-    github, spy = FakeGitHub(repo), LensSpy([])
-    await review_at(github, repo.head, spy, memory, tmp_path)
+async def test_a_moved_merge_base_carries_the_findings_reanchored(
+    repo: GitRepo, memory: ReviewMemory, tmp_path: Path
+) -> None:
+    github, spy = FakeGitHub(repo), LensSpy([finding(5), finding(3, title="Loop is wrong")])
+    spy_verifier = flaky_verifier(github)  # line 5 can't be verified, line 3 is rejected
+    await review_at(github, repo.head, spy_verifier, memory, tmp_path)
     prior = memory.last(CONVERSATION)
     assert prior is not None
     memory.remember(CONVERSATION, PriorReview(**{**prior.__dict__, "base_sha": "f" * 40}))  # e.g. main merged in
-    await review_at(github, add_commit(repo, {"stats.py": FIXED}), spy, memory, tmp_path)
-    assert len(spy.runs[-1]["prompts"]) == 1
+    shifted = "import math\n" + HEAD_SOURCE  # one line added on top: everything moves down by one
+    await review_at(github, add_commit(repo, {"stats.py": shifted}), spy, memory, tmp_path)
+
+    prompts = spy.runs[-1]["prompts"]
+    assert len(prompts) == 1 and "New commits" not in prompts[0]  # the conversation resume is skipped
+    prompt = prompts[0]
+    assert "the base moved" in prompt and "Line numbers have been moved to the current head." in prompt
+    check_again, rejected = prompt.split("# Candidates its verifier rejected", 1)
+    assert "# Candidates it could not verify (check them again)" in check_again
+    assert "- stats.py:6 Mean is off by one (was stats.py:5)" in check_again
+    assert "- stats.py:4 Loop is wrong: not a real bug (was stats.py:3)" in rejected
+    entry = starts(memory, tmp_path)[-1]
+    assert (entry["mode"], entry["reasons"]) == ("carried", ["base moved"])
+    assert entry["carried"] == {"findings": 0, "unverified": 1, "dropped": 1, "anchored": True}
 
 
-async def test_a_vanished_previous_head_starts_fresh(repo: GitRepo, memory: ReviewMemory, tmp_path: Path) -> None:
-    """GitHub answers 404 for a head garbage-collected after a force-push: review afresh, don't fail."""
-    github, spy = FakeGitHub(repo), LensSpy([])
+async def test_a_vanished_previous_head_carries_the_old_lines(
+    repo: GitRepo, memory: ReviewMemory, tmp_path: Path
+) -> None:
+    """GitHub answers 404 for a head garbage-collected after a force-push: carry the findings, don't fail."""
+    github, spy = FakeGitHub(repo), LensSpy([finding(5)])
     await review_at(github, repo.head, spy, memory, tmp_path)
     prior = memory.last(CONVERSATION)
     assert prior is not None
     memory.remember(CONVERSATION, PriorReview(**{**prior.__dict__, "head_sha": "e" * 40}))
     await review_at(github, add_commit(repo, {"stats.py": FIXED}), spy, memory, tmp_path)
-    assert len(spy.runs[-1]["prompts"]) == 1 and "New commits" not in spy.runs[-1]["prompts"][0]
+    prompt = spy.runs[-1]["prompts"][0]
+    assert len(spy.runs[-1]["prompts"]) == 1 and "New commits" not in prompt
+    assert "Line numbers refer to `eeeeeee`, which can't be read any more" in prompt
+    assert "- stats.py:5 [P1] Mean is off by one\n" in prompt
+    entry = starts(memory, tmp_path)[-1]
+    assert entry["reasons"] == ["force-push"] and entry["carried"]["anchored"] is False
+
+
+def test_the_start_log_rolls_over(memory: ReviewMemory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from autoreviewer.review import memory as memory_module
+
+    monkeypatch.setattr(memory_module, "MAX_STARTS_LOG_BYTES", 50)
+    for n in range(3):
+        memory.log_start({"n": n, "pad": "x" * 40})
+    log = tmp_path / "steps" / STARTS_LOG
+    assert [json.loads(line)["n"] for line in log.read_text().splitlines()] == [2]
+    assert [json.loads(line)["n"] for line in log.with_name(STARTS_LOG + ".1").read_text().splitlines()] == [1]
+
+
+def test_a_failing_start_log_never_fails_the_review(tmp_path: Path) -> None:
+    (tmp_path / "file").write_text("")
+    ReviewMemory(tmp_path / "file" / "steps").log_start({"mode": "fresh"})  # can't create the directory: logged
 
 
 def test_a_corrupt_index_means_no_prior_review(memory: ReviewMemory, tmp_path: Path) -> None:
@@ -168,9 +254,9 @@ def test_a_corrupt_index_means_no_prior_review(memory: ReviewMemory, tmp_path: P
 
 async def test_closing_the_pr_forgets_everything(repo: GitRepo, memory: ReviewMemory, tmp_path: Path) -> None:
     await review_at(FakeGitHub(repo), repo.head, LensSpy([]), memory, tmp_path)
-    assert any((tmp_path / "steps").iterdir())
+    assert pr_files(tmp_path)
     memory.forget(CONVERSATION)
-    assert memory.last(CONVERSATION) is None and not any((tmp_path / "steps").iterdir())
+    assert memory.last(CONVERSATION) is None and not pr_files(tmp_path)
 
 
 def test_conversation_ids_are_per_pr_and_case_insensitive() -> None:
@@ -232,7 +318,7 @@ async def test_a_pr_closed_mid_review_keeps_no_memory(
     assert github.reviews == []
     assert result.conclusion == "neutral"  # Superseded or Review failed, never a verdict
     assert memory.last(CONVERSATION) is None
-    assert not (tmp_path / "steps").exists() or not any((tmp_path / "steps").iterdir())
+    assert not pr_files(tmp_path)
 
 
 async def test_a_newer_head_keeps_the_memory_but_posts_nothing(

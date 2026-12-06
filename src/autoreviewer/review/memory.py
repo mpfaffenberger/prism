@@ -7,14 +7,19 @@ findings it posted and dropped. A run that crashed is never continued by a later
 attempt resumes it after a restart: see `checkpoints`). Closing the PR deletes the directory, and with it
 everything stored about the PR, checkpoints included.
 
+Beside the PR directories, `review-starts.jsonl` records how each review started (continued, carried or fresh,
+and why), so how often reviews lose their context can be measured across restarts. It outlives closed PRs.
+
 Lives in the reviewer's own container, never in a sandbox: the history is trusted input to every later
 review of the PR, so it must stay where untrusted code can't touch it.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import logging
 import os
 import shutil
 import uuid
@@ -27,6 +32,11 @@ from pydantic_ai_harness.step_persistence import FileStepStore, StepPersistence,
 from autoreviewer.github import Repo
 
 LENS_AGENT = "lens"
+STARTS_LOG = "review-starts.jsonl"
+MAX_STARTS_LOG_BYTES = 4 << 20
+"""Past this, the start log rolls over to `review-starts.jsonl.1` (one old file is kept)."""
+
+logger = logging.getLogger("autoreviewer.memory")
 
 
 def conversation_id(repo: Repo, number: int) -> str:
@@ -81,6 +91,19 @@ class ReviewMemory:
         temporary = directory / f".index.{uuid.uuid4().hex}.json"
         temporary.write_text(json.dumps(asdict(review)))
         os.replace(temporary, directory / "index.json")  # atomic: a crash leaves the old index intact
+
+    def log_start(self, entry: dict[str, object]) -> None:
+        """Append one review's start (see job.review_change) to the start log. Never fails the review."""
+        path = self._root / STARTS_LOG
+        try:
+            self._root.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(FileNotFoundError):
+                if path.stat().st_size > MAX_STARTS_LOG_BYTES:
+                    os.replace(path, path.with_name(STARTS_LOG + ".1"))
+            with path.open("a") as log:
+                log.write(json.dumps(entry, sort_keys=True) + "\n")
+        except OSError:
+            logger.warning("could not record how a review started", exc_info=True)
 
     def forget(self, conversation: str) -> None:
         shutil.rmtree(self.directory(conversation), ignore_errors=True)
