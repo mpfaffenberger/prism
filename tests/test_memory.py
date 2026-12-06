@@ -280,10 +280,8 @@ async def test_an_unreadable_conversation_carries_the_findings(
     prompts = spy.runs[-1]["prompts"]
     assert len(prompts) == 1 and "the earlier conversation couldn't be read" in prompts[0]
     assert "- stats.py:5 [P1] Mean is off by one\n" in prompts[0]
-    assert (starts(memory, tmp_path)[-1]["mode"], starts(memory, tmp_path)[-1]["reasons"]) == (
-        "carried",
-        ["no history"],
-    )
+    entry = starts(memory, tmp_path)[-1]
+    assert (entry["mode"], entry["reasons"]) == ("carried", ["no history"])
 
 
 class UnfetchablePrevious(LocalSource):
@@ -340,6 +338,25 @@ async def test_carried_findings_say_when_their_code_changed_or_their_file_is_gon
     assert "- notes.py:1 [P1] Greeting is rude (the file has been deleted since)" in prompt
 
 
+async def test_a_failing_reanchor_diff_carries_the_old_lines(
+    repo: GitRepo, memory: ReviewMemory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from autoreviewer.review import job
+    from autoreviewer.review.workspace import GitError
+
+    async def broken(workspace: Workspace, paths: object) -> str:
+        raise GitError("git diff failed: out of memory")
+
+    github, spy = FakeGitHub(repo), LensSpy([finding(5)])
+    await review_at(github, repo.head, spy, memory, tmp_path)
+    monkeypatch.setattr(job, "diff_since_previous", broken)
+    await review_at(github, add_commit(repo, {"notes.py": "X = 1\n"}), spy, memory, tmp_path, version="v2")
+    prompt = spy.runs[-1]["prompts"][0]
+    assert f"Line numbers refer to `{repo.head[:7]}`" in prompt and "- stats.py:5 [P1] Mean is off by one\n" in prompt
+    entry = starts(memory, tmp_path)[-1]
+    assert (entry["mode"], entry["carried"]["anchored"]) == ("carried", False)
+
+
 def test_the_start_log_rolls_over(memory: ReviewMemory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from autoreviewer.review import memory as memory_module
 
@@ -368,6 +385,7 @@ async def test_closing_the_pr_forgets_everything(repo: GitRepo, memory: ReviewMe
     assert pr_files(tmp_path)
     memory.forget(CONVERSATION)
     assert memory.last(CONVERSATION) is None and not pr_files(tmp_path)
+    assert len(starts(memory, tmp_path)) == 1  # the start log outlives the PR: it holds only ids and SHAs
 
 
 def test_conversation_ids_are_per_pr_and_case_insensitive() -> None:

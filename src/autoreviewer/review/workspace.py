@@ -123,7 +123,8 @@ async def fetch(
     await run_git(dest, "branch", "-q", "-f", BASE, base)
     await run_git(dest, "branch", "-q", "-f", HEAD, head)
     if previous and previous not in commits:
-        # Best effort: after a force-push the last reviewed head may be gone, which costs only what it would add.
+        # Best effort: after a force-push the last reviewed head may be gone, so this fetch can fail. Losing it
+        # costs only the re-anchoring: carried findings keep the old head's line numbers (job._carry).
         try:
             await run_git(dest, "fetch", "-q", "--depth=1", "--no-tags", url, previous, env=auth)
         except GitError:
