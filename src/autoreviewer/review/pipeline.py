@@ -160,6 +160,8 @@ class Outcome:
     standing: bool = False
     """An earlier review of this same commit left a blocking finding that still stands
     (posting.Publisher.standing): unchanged code can't be approved over it, whatever this review found."""
+    advisory_skipped: str = ""
+    """Why the advisory lenses didn't run on this push (settled.py), or empty when they ran."""
 
     @property
     def posted(self) -> list[Finding]:

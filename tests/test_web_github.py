@@ -21,6 +21,7 @@ from githubkit import AppAuthStrategy, GitHub
 
 from autoreviewer.github import (
     CHECK_NAME,
+    CheckRun,
     Comparison,
     GitHubApp,
     PostedComment,
@@ -133,6 +134,14 @@ class FakeGitHub:
         if method == "PUT" and path == f"{base}/pulls/7/reviews/31/dismissals":
             self.writes.append(("dismiss_review", path, json.loads(request.content)))
             return httpx2.Response(200, json={"id": 31, "state": "DISMISSED"})
+        if method == "GET" and path == f"{base}/commits/{HEAD}/check-runs":
+            assert request.url.params.get("filter") == "latest"
+            page = int(request.url.params.get("page", "1"))
+            # 100 on the first page, so the second is read too.
+            runs = [{"name": f"job{n}", "status": "completed", "conclusion": "success"} for n in range(100)]
+            if page == 2:
+                runs = [{"name": "ci", "status": "in_progress", "conclusion": None}]
+            return httpx2.Response(200, json={"total_count": 101, "check_runs": runs})
         if method == "POST" and path == "/graphql":
             return self._graphql(json.loads(request.content))
         return httpx2.Response(404, json={"message": f"unexpected {method} {path}"})
@@ -306,3 +315,11 @@ async def test_review_threads_are_read_page_by_page_and_settled_both_ways(
         ("graphql", "minimizeComment", {"id": "N11"}),
         ("graphql", "unminimizeComment", {"id": "N12"}),
     ]
+
+
+async def test_check_runs_are_read_page_by_page(fake_and_app: tuple[FakeGitHub, GitHubApp]) -> None:
+    _, app = fake_and_app
+    runs = await app.check_runs(REPO, HEAD)
+    assert len(runs) == 101
+    assert runs[0] == CheckRun("job0", "completed", "success")
+    assert runs[-1] == CheckRun("ci", "in_progress", None)
