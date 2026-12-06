@@ -106,7 +106,8 @@ async def load_gate(
     github: PullRequests, repo: Repo, number: int, *, head_sha: str, author: str, budget: int | None
 ) -> AdvisoryGate:
     """The gate for a review of `head_sha`, from the bot's comments and reviews on the PR. If GitHub can't be read,
-    it's treated as a later round with nothing counted: only P0/P1 advisory findings pass, within the budget."""
+    it's treated as a later round with nothing counted, within the budget: advice passes only if it is P0/P1, a
+    linter's, or on a line a continued review says changed since the last one (`fresh`, set later from git)."""
     try:
         comments = await github.posted_comments(repo, number, author=author)
         reviews = await github.posted_reviews(repo, number, author=author)

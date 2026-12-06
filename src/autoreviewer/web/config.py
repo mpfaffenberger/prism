@@ -72,7 +72,8 @@ class Settings:
     """Confirmed findings at this priority or more urgent (0 = P0 ... 3 = P3) block the merge; 3 blocks on all."""
     advisory_budget: int | None = DEFAULT_ADVISORY_BUDGET
     """PRISM_ADVISORY_BUDGET: findings each advisory category may post over a PR's life (`off`: no lifetime cap).
-    After the first round, advisory findings also need P0/P1 or a line the latest push changed (review/budget.py)."""
+    After the first round, advisory findings also need P0/P1, a linter's (`lint`), or a line changed since the last
+    review (review/budget.py)."""
     soft_deadline_minutes: float = DEFAULT_SOFT_S / 60
     """After this, every lens wraps up with what it has; a review cut short never approves."""
     hard_deadline_minutes: float = MAX_REVIEW_S / 60

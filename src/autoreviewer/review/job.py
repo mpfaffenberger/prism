@@ -548,7 +548,7 @@ async def review_change(
             memory.log_start(_start_entry(conversation, head_sha, base, attempt, prior, reasons, continuation, carried))
         if advisory_gate is not None:
             # After the first round, advice needs P0/P1 or a line changed since the last review (#79). Without a
-            # continued review, what changed since can't be told (None): only P0/P1 pass.
+            # continued review, what changed since can't be told (None): only P0/P1 and linter findings pass.
             advisory_gate.fresh = delta
         progress = progress or Progress()
         skip_advisory = None

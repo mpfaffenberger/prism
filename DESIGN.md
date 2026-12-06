@@ -174,10 +174,11 @@ findings again: PR #65's rounds added 6, then 11, 18 and 19 new threads, 41 of i
 was resolved. On top of the per-review caps, each advisory category (DRY, docs, tests, simplify, lint) posts at most
 `PRISM_ADVISORY_BUDGET` (10) findings over the PR's life, counted from the bot's finding comments on the PR (their
 marker records the kind); `off` removes the lifetime cap. A finding off the diff's hunks is listed in the review
-body instead, with no comment a later review could count: those are capped per review only. After the first round (the bot has reviewed another commit
-of the PR), an advisory finding is posted only if it is P0/P1, a linter's unused import (`lint`, proven by ruff and
-often on a line no push touched), or on a line changed since the last review (the
-continued review's delta); when that can't be told (no review to continue, or GitHub unreadable), only P0/P1 pass.
+body instead, with no comment a later review could count: those are capped per review only. After the first round
+(the bot has reviewed another commit of the PR, or GitHub can't be read to tell), an advisory finding is posted only
+if it is P0/P1, a linter's unused import (`lint`, proven by ruff and often on a line no push touched), or on a line
+changed since the last review (the continued review's delta); with no review to continue, only P0/P1 and `lint`
+pass.
 On a continued review the advisory lenses already drop advice off those lines before verifying it (`in_delta`).
 The gate applies where findings are posted, early comments and the verdict alike; a held-back finding still counts
 as reported (so it never makes an old thread look fixed), and the check summary says how many were held back.
