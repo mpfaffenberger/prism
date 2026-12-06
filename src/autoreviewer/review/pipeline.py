@@ -70,6 +70,19 @@ class PullRequestText:
     skipped: list[ChangedPath]
     patches: dict[str, str]
     """Hunks per reviewable path, from git: decides which lines take an inline comment."""
+    since_last_review: Mapping[str, frozenset[int]] | None = None
+    """For the advisory lenses on a continued review: the new-file lines each file changed since the last reviewed
+    head (what diff_since_last_review shows). Their findings must land on one (`in_delta`). None: the whole PR."""
+
+
+def in_delta(pr: PullRequestText, path: str, first: int, last: int) -> bool:
+    """Whether a finding on lines `first`..`last` of `path` is in scope: always, unless `pr` is limited to what
+    changed since the last review, and then only if one of those lines changed since."""
+    return pr.since_last_review is None or any(first <= line <= last for line in pr.since_last_review.get(path, ()))
+
+
+OUTSIDE_DELTA = "outside the lines changed since the last review"
+"""Why an advisory finding is dropped unverified on a continued review (`in_delta`)."""
 
 
 def blocks(finding: Finding, block_at: int) -> bool:
@@ -112,7 +125,8 @@ class Outcome:
     general: list[Finding] = field(default_factory=list[Finding])
     """Confirmed, but outside the diff hunks: goes in the review body."""
     rejected: list[tuple[Finding, str]] = field(default_factory=list[tuple[Finding, str]])
-    """The verifier's verdict was "not a bug" (or the path isn't in the PR)."""
+    """The verifier's verdict was "not a bug", or the finding was dropped without one: its path isn't in the PR, or
+    it is advice outside the lines changed since the last review (OUTSIDE_DELTA)."""
     unverified: list[tuple[Finding, str]] = field(default_factory=list[tuple[Finding, str]])
     """The verifier never reached a verdict (e.g. the model server failed). Not posted, but not judged
     either: later reviews must check these again rather than treat them as rejected."""
@@ -252,8 +266,38 @@ def lens_prompt(pr: PullRequestText) -> str:
         lines.append(f"- ... and {more} more: call changed_files() for the full list")
     if pr.skipped:
         lines.append(f"\n{len(pr.skipped)} generated, vendored, binary, or deleted file(s) are not reviewed.")
-    lines.append("\nStart with diff(path) for each file above.")
+    if pr.since_last_review is None:
+        lines.append("\nStart with diff(path) for each file above.")
+    else:
+        lines.extend(_delta_scope(pr.since_last_review, [change.path for change in listed]))
     return "\n".join(lines)
+
+
+def _delta_scope(delta: Mapping[str, frozenset[int]], paths: Sequence[str]) -> list[str]:
+    """The continued review's scope for an advisory lens: only the lines changed since the last review."""
+    lines = [
+        "\n# Scope: only what changed since the last review\n",
+        "This pull request was reviewed before, at an earlier head, and the code that review saw has had its "
+        "advice. Review only the lines changed since then: start with diff_since_last_review(path) for each file "
+        "above, and use diff(path) and the file tools only for context. Report findings only on the new-file "
+        "lines listed below. Code the earlier review already saw is out of scope, even where you would flag it "
+        "now: findings anywhere else are discarded unchecked.\n",
+    ]
+    for path in paths:
+        ranges = _ranges(delta.get(path, frozenset()))
+        lines.append(f"- {path}: {ranges or 'only removals: nothing to comment on'}")
+    return lines
+
+
+def _ranges(numbers: Iterable[int]) -> str:
+    """Line numbers as compact ranges: {1, 2, 3, 7} -> "1-3, 7"."""
+    spans: list[list[int]] = []
+    for number in sorted(numbers):
+        if spans and number == spans[-1][1] + 1:
+            spans[-1][1] = number
+        else:
+            spans.append([number, number])
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in spans)
 
 
 def continuation_prompt(pr: PullRequestText, continuation: Continuation) -> str:
@@ -339,9 +383,16 @@ def current_workspace(history: list[ModelMessage] | None) -> Literal["new"] | No
     return None
 
 
-def finder_prompt(prompt: str, history: list[ModelMessage] | None) -> str:
+def finder_prompt(prompt: str, history: list[ModelMessage] | None, *, delta: bool = False) -> str:
+    """`prompt`, with a note to re-read the code if the finder has a history. With `delta`, its scope is the lines
+    changed since the last review (lens_prompt's scope), not the whole PR."""
     if not history:
         return prompt
+    if delta:
+        return (
+            prompt + "\nEarlier tool results are stale. Re-read the current code and review, for the current HEAD, "
+            "the lines changed since the last review given above: nothing else is in scope."
+        )
     return (
         prompt + "\nEarlier tool results are stale. Re-read the current code and complete the whole "
         "review in scope for the current HEAD, not just a delta from the previous review."
@@ -468,6 +519,11 @@ class Judge:
         if finding.path not in self._reviewable:  # hallucinated or out of scope, not worth a verifier call
             self._record(self._outcome.rejected, key, (finding, "path is not among the changed files"))
             return f"{finding.path} is not among the changed files: not reported."
+        if finding.kind in ADVISORY_KINDS and not in_delta(
+            self._pr, finding.path, finding.start_line or finding.line, finding.line
+        ):  # a continued review's advice is on what changed since the last one, not what that one saw
+            self._record(self._outcome.rejected, key, (finding, OUTSIDE_DELTA))
+            return f"{finding.path}:{finding.line} didn't change since the last review: not reported."
         if finding.confidence < MIN_CONFIDENCE:
             self._record(self._outcome.low_confidence, key, finding)
             return "Below the confidence needed to verify it: not reported."
@@ -644,7 +700,7 @@ async def review_lens(
             kind,
             lens,
             lambda messages, resuming, recorders: lens.run(
-                None if resuming else finder_prompt(lens_prompt(pr), messages),
+                None if resuming else finder_prompt(lens_prompt(pr), messages, delta=pr.since_last_review is not None),
                 message_history=messages,
                 workspace=current_workspace(messages),
                 instructions=combined,
@@ -858,7 +914,7 @@ async def review_advisory(
             "advisory",
             finder,
             lambda messages, resuming, recorders: finder.run(
-                None if resuming else finder_prompt(lens_prompt(pr), messages),
+                None if resuming else finder_prompt(lens_prompt(pr), messages, delta=pr.since_last_review is not None),
                 instructions=FOCUS,
                 message_history=messages,
                 workspace=current_workspace(messages),

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Protocol
 
 from autoreviewer.github import Repo
-from autoreviewer.review.diff import ChangedPath, parse_changes, split_git_diff
+from autoreviewer.review.diff import ChangedPath, added_lines, parse_changes, split_git_diff
 
 BASE, HEAD, PREVIOUS = "base", "head", "previous"
 """Branch names the reviewers use: `git diff base head` is exactly the PR's change, and
@@ -147,6 +147,15 @@ async def read_changes_since_previous(workspace: Workspace) -> list[ChangedPath]
     name_status = await run_git(root, "diff", "--name-status", "-z", *DIFF_ARGS, PREVIOUS, HEAD)
     numstat = await run_git(root, "diff", "--numstat", "-z", *DIFF_ARGS, PREVIOUS, HEAD)
     return parse_changes(name_status, numstat)
+
+
+async def read_lines_since_previous(workspace: Workspace) -> dict[str, frozenset[int]]:
+    """The new-file lines each file added or changed between the last reviewed head and this one: the lines
+    diff_since_last_review marks with "+" (empty if not resuming)."""
+    if workspace.previous is None:
+        return {}
+    patches = split_git_diff(await run_git(workspace.root, "diff", "-U0", *DIFF_ARGS, PREVIOUS, HEAD))
+    return {path: added_lines(patch) for path, patch in patches.items()}
 
 
 class GitHubSource:
