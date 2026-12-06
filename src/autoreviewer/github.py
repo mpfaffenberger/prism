@@ -183,6 +183,10 @@ class PullRequests(PullRequestReader, Protocol):
         """Every inline comment `author` left on the PR, where GitHub places it on the current head."""
         ...
 
+    async def posted_reviews(self, repo: Repo, number: int, *, author: str) -> list[PostedReview]:
+        """`author`'s reviews of the PR, every commit, oldest first."""
+        ...
+
     async def reply(self, repo: Repo, number: int, root_id: int, body: str) -> None:
         """A reply in the thread whose first comment is `root_id`."""
         ...
@@ -198,10 +202,6 @@ class Conversations(PullRequests, Protocol):
 
     async def thread(self, repo: Repo, number: int, root_id: int) -> list[ThreadComment]:
         """The thread's first comment, then its replies, oldest first."""
-        ...
-
-    async def posted_reviews(self, repo: Repo, number: int, *, author: str) -> list[PostedReview]:
-        """`author`'s reviews of the PR, every commit, oldest first."""
         ...
 
     async def dismiss_review(self, repo: Repo, number: int, review_id: int, *, message: str) -> None: ...

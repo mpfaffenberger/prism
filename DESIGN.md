@@ -168,6 +168,17 @@ DRY findings never block (`ADVISORY_KINDS`), at most 5 (`MAX_DRY_POSTED`) are ve
 the lens's best 5 by its own ranking (counting only findings past the free filters), and a continued review only looks at files changed since the last one.
 `PRISM_DRY=false` turns it off.
 
+**The PR's advisory budget** (`review/budget.py`, #79). A cap per review let every push add that many advisory
+findings again: PR #65's rounds added 6, then 11, 18 and 19 new threads, 41 of its 54 advisory, though every thread
+was resolved. On top of the per-review caps, each advisory category (DRY, docs, tests, simplify, lint) posts at most
+`PRISM_ADVISORY_BUDGET` (10) findings over the PR's life, counted from the bot's finding comments on the PR (their
+marker records the kind); `off` removes the lifetime cap. After the first round (the bot has reviewed another commit
+of the PR), an advisory finding is posted only if it is P0/P1 or on a line the latest push changed (`git diff
+previous head`); when that can't be told (no previous review to continue, or GitHub unreadable), only P0/P1 pass.
+The gate applies where findings are posted, early comments and the verdict alike; a held-back finding still counts
+as reported (so it never makes an old thread look fixed), and the check summary says how many were held back.
+Blocking kinds are never held back.
+
 **Docs and tests lenses** (Nov 18, off until their evals are in: `PRISM_DOCS`, `PRISM_TESTS`). Both
 are advisory like DRY: never block, at most `MAX_ADVISORY_POSTED` (5) each, only files changed since the last
 review when continuing. Both are found by DeepSeek and checked by Qwen, the other model. Kimi K3.1 Pro checked

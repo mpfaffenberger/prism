@@ -11,7 +11,7 @@ import asyncio
 import hashlib
 import logging
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from typing import cast
 
@@ -186,10 +186,14 @@ class Publisher:
         author: str,
         block_at: int,
         deadline: Deadline | None = None,
+        admit: Callable[[Finding], bool] | None = None,
     ):
         self._github, self._repo, self._number = github, repo, number
         self._head_sha, self._author, self._block_at = head_sha, author, block_at
         self._deadline = deadline
+        self._admit = admit
+        """Whether a new comment may be posted for a finding (budget.AdvisoryGate.admit): one it refuses isn't posted,
+        and the verdict holds it back too. Asked only once no existing comment covers the finding."""
         self.posted: dict[str, int] = {}
         """Fingerprint -> the most urgent priority posted for it (this review, or found on the PR)."""
         self._findings: list[Finding] = []
@@ -228,6 +232,8 @@ class Publisher:
                 if any(same_defect(f, finding) and f.priority <= finding.priority for f in self._findings):
                     self.posted[key] = finding.priority
                     return
+                if self._admit is not None and not self._admit(finding):
+                    return  # over the PR's advisory budget (budget.py): job.py holds it back from the verdict too
                 if self._deadline is not None and self._deadline.past_cutoff:
                     # Queued behind another post when checking stopped waiting. Each write started now would
                     # come out of the time kept for the verdict, which carries this finding instead.

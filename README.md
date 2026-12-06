@@ -21,7 +21,7 @@ Prism reads the diff **and the code around it**. When the finder flags a correct
 | DRY | Is there already a helper here that handles this exact case? |
 | Docs & tests (opt-in) | Which documented promise changed? Would a test notice? |
 
-**A suggestion isn't a veto.** High-priority correctness and security findings can request changes, as can blocking typing-lint findings. Reuse suggestions stay advisory. An incomplete blocking review doesn't earn an approval. To enforce the verdict at merge time, make the `autoreviewer` check required in your repository rules.
+**A suggestion isn't a veto.** High-priority correctness and security findings can request changes, as can blocking typing-lint findings. Reuse suggestions stay advisory, and taper off over pushes: each advisory category posts at most 10 findings over a PR's life (`PRISM_ADVISORY_BUDGET`), and after the first review only urgent ones or ones on lines the latest push changed. An incomplete blocking review doesn't earn an approval. To enforce the verdict at merge time, make the `autoreviewer` check required in your repository rules.
 
 ## Talk back, in the thread
 

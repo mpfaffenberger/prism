@@ -29,6 +29,7 @@ from autoreviewer.github import (
     ReviewEvent,
     adds_to,
 )
+from autoreviewer.review.budget import AdvisoryGate, load_gate
 from autoreviewer.review.checkpoints import TurnCheckpoints
 from autoreviewer.review.deadline import DEFAULT_SOFT_S, MAX_REVIEW_S, Deadline, checking_cutoff
 from autoreviewer.review.diff import MAX_CHANGED_LINES, added_lines, select
@@ -63,7 +64,14 @@ from autoreviewer.review.schemas import (
 )
 from autoreviewer.review.sessions import RoleSessions
 from autoreviewer.review.simplify import SimplifierFactory, suggest
-from autoreviewer.review.workspace import RepoSource, Workspace, read_changes, read_changes_since_previous
+from autoreviewer.review.workspace import (
+    RepoSource,
+    Workspace,
+    lines_changed_since_previous,
+    read_changes,
+    read_changes_since_previous,
+)
+from autoreviewer.web.config import DEFAULT_ADVISORY_BUDGET
 from autoreviewer.web.routing import PullRequestUpdated, ThreadReply
 
 logger = logging.getLogger("autoreviewer.job")
@@ -211,6 +219,8 @@ class ReviewDeps:
     """After this, every lens wraps up with what it has (see deadline.py)."""
     hard_deadline_s: float = MAX_REVIEW_S
     """After this, the review is cancelled: no verdict (findings already posted stay)."""
+    advisory_budget: int | None = DEFAULT_ADVISORY_BUDGET
+    """Findings each advisory category may post over a PR's life (see budget.py); None for no lifetime cap."""
 
 
 @dataclass(frozen=True)
@@ -418,6 +428,7 @@ async def review_change(
     publish: Publish | None = None,
     deadline: Deadline | None = None,
     attempt: str | None = None,
+    advisory_gate: AdvisoryGate | None = None,
 ) -> Reviewed | CheckResult:
     """Review one PR head: check it out, find what changed, run lens and verifier.
 
@@ -465,6 +476,9 @@ async def review_change(
             repo, head=head_sha, base=base, dest=Path(scratch) / "repo", previous=prior.head_sha if prior else None
         )
         changes, patches = await read_changes(workspace)
+        if advisory_gate is not None and advisory_gate.later_round:
+            # Which lines the latest push changed: after the first round, advisory findings elsewhere wait (#79).
+            advisory_gate.fresh = await lines_changed_since_previous(workspace)
         selection = select(changes)
         if not selection.reviewable:
             return CheckResult(
@@ -739,6 +753,9 @@ async def _review(
     elif deps.blocking is None and deps.select_correctness is not None:
         agents, version = deps.select_correctness()
     conversation = conversation_id(repo, pull.number)
+    gate = await load_gate(
+        deps.github, repo, pull.number, head_sha=pull.head_sha, author=deps.bot_login, budget=deps.advisory_budget
+    )
     publisher = Publisher(
         deps.github,
         repo,
@@ -747,6 +764,7 @@ async def _review(
         author=deps.bot_login,
         block_at=deps.block_at,
         deadline=deadline,
+        admit=gate.admit,
     )
     try:
         result = await _unless_superseded(
@@ -774,6 +792,7 @@ async def _review(
                 publish=publisher,
                 deadline=deadline,
                 attempt=attempt,
+                advisory_gate=gate,
             ),
         )
 
@@ -804,6 +823,8 @@ async def _review(
     result.outcome.standing = await publisher.standing()
     # A lens that failed after posting: its comments are on the PR, so the verdict counts them (#43's review).
     result.outcome.absorb(Outcome(inline=[f for f in publisher.findings if f not in result.outcome.posted]))
+    # The PR's advisory budget: what the publisher held back stays out of the verdict too.
+    gate.hold_back(result.outcome, posted=publisher.posted, head_sha=pull.head_sha)
     previous = await post_review(
         deps.github,
         repo,
@@ -879,6 +900,8 @@ def _summary(outcome: Outcome) -> CheckResult:
         notes += f" {len(advisory)} advisory (non-blocking) finding(s) posted."
     if simplify:
         notes += f" {len(simplify)} optional simplification(s) suggested."
+    if held := outcome.held_back:
+        notes += f" {len(held)} advisory finding(s) held back by the PR's advisory budget."
     if outcome.rejected:
         notes += f" {len(outcome.rejected)} candidate finding(s) were dropped by verification."
     if unchecked := outcome.unchecked:

@@ -642,6 +642,7 @@ def main() -> None:
         lenses=lenses,
         soft_deadline_s=settings.soft_deadline_minutes * 60,
         hard_deadline_s=settings.hard_deadline_minutes * 60,
+        advisory_budget=settings.advisory_budget,
     )
     overflow = overflow_deps(settings, deps, plan)
     durable.configure(settings.database)

@@ -140,6 +140,9 @@ class Outcome:
     cut: set[str] = field(default_factory=set[str])
     """Kinds whose checking the deadline cut off (deadline.py): not every candidate of theirs was judged. A
     kind that can block leaves the review cut short; an advisory one only loses the candidates in question."""
+    held_back: list[Finding] = field(default_factory=list[Finding])
+    """Confirmed advisory findings the PR's advisory budget kept from being posted (budget.AdvisoryGate.hold_back):
+    reported, so a thread of their kind in their file never counts as fixed, but never posted."""
     standing: bool = False
     """An earlier review of this same commit left a blocking finding that still stands
     (posting.Publisher.standing): unchanged code can't be approved over it, whatever this review found."""
@@ -190,6 +193,7 @@ class Outcome:
             *(f for f, _ in [*self.unverified, *self.rejected]),
             *self.low_confidence,
             *self.merged,
+            *self.held_back,
         ]
 
     def uncover(self, kinds: Iterable[str]) -> None:
@@ -206,6 +210,7 @@ class Outcome:
         self.cut |= other.cut
         self.covered |= other.covered
         self.merged += other.merged
+        self.held_back += other.held_back
         self.low_confidence += other.low_confidence
         for target, findings in ((self.inline, other.inline), (self.general, other.general)):
             for finding in findings:

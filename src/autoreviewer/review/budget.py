@@ -1,0 +1,125 @@
+"""A PR's advisory budget: advisory findings should taper off over pushes, not come back in full with each one (#79).
+
+Each review caps how many findings of an advisory category it posts, but a cap per round lets every push add that
+many again. On top of it, over a PR's whole life:
+
+- each advisory category posts at most `budget` findings, counted from the bot's own finding comments on the PR
+  (their marker records the kind). `budget` is PRISM_ADVISORY_BUDGET (web/config.py, 10 by default);
+- after the first round (the bot has reviewed another commit of the PR), an advisory finding is posted only if it is
+  P0/P1 or on a line the latest push changed. If what that push changed can't be told, only P0/P1 pass.
+
+Blocking kinds (correctness, security, types) are never held back. Decided by code, never by a model.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import Counter
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+
+from autoreviewer.github import PostedComment, PullRequests, Repo
+from autoreviewer.review.pipeline import Outcome
+from autoreviewer.review.posting import covered, finding_marker, fingerprint
+from autoreviewer.review.schemas import ADVISORY_KINDS, Finding
+
+logger = logging.getLogger("autoreviewer.budget")
+
+URGENT = 1
+"""After the first round, an advisory finding this urgent (P0, P1) passes wherever it is."""
+
+_Key = tuple[str, str, int, int]
+
+
+def advisory_counts(comments: Iterable[PostedComment]) -> Counter[str]:
+    """How many finding comments the bot has posted on the PR in each advisory category, wherever GitHub shows them
+    now (outdated, resolved and withdrawn ones too: they were posted). Replies aren't findings."""
+    return Counter(
+        kind
+        for comment in comments
+        if comment.in_reply_to is None
+        and (match := finding_marker(comment.body))
+        and (kind := match[3]) in ADVISORY_KINDS
+    )
+
+
+@dataclass
+class AdvisoryGate:
+    """Decides which advisory findings a review may post. Stateful and idempotent: each admitted finding takes one
+    from its category's budget, once; asking again about the same finding gives the same answer."""
+
+    budget: int | None
+    """Per advisory category, over the PR's life; None for no lifetime cap."""
+    used: Counter[str] = field(default_factory=Counter[str])
+    """Advisory finding comments already on the PR, by kind; this review's admissions are added as they happen."""
+    later_round: bool = False
+    """The bot has already reviewed another commit of this PR."""
+    fresh: Mapping[str, frozenset[int]] | None = None
+    """New-file lines the latest push changed, by path; None when that can't be told."""
+    _decided: dict[_Key, bool] = field(default_factory=dict[_Key, bool])
+
+    def admit(self, finding: Finding) -> bool:
+        """Whether `finding` may be posted; if it may, and it is advisory, it takes one from its budget."""
+        if finding.kind not in ADVISORY_KINDS:
+            return True
+        key = (finding.kind, finding.path, finding.line, finding.priority)
+        if key not in self._decided:
+            if reason := self._refusal(finding):
+                logger.info("held back %s %s:%d: %s", finding.kind, finding.path, finding.line, reason)
+                self._decided[key] = False
+            else:
+                self.used[finding.kind] += 1
+                self._decided[key] = True
+        return self._decided[key]
+
+    def _refusal(self, finding: Finding) -> str | None:
+        if self.later_round and finding.priority > URGENT and not self._on_fresh_line(finding):
+            return "after the first round, only P0/P1 or lines the latest push changed"
+        if self.budget is not None and self.used[finding.kind] >= self.budget:
+            return f"the PR's {finding.kind} budget of {self.budget} is used up"
+        return None
+
+    def _on_fresh_line(self, finding: Finding) -> bool:
+        if self.fresh is None:
+            return False
+        lines = self.fresh.get(finding.path, frozenset[int]())
+        # A suggestion spans start_line..line: any changed line in it counts.
+        return any(line in lines for line in range(finding.start_line or finding.line, finding.line + 1))
+
+    def hold_back(self, outcome: Outcome, *, posted: Mapping[str, int], head_sha: str) -> None:
+        """Before the verdict: move the advisory findings this gate refuses from `outcome`'s inline and general lists
+        to `held_back`. One already on the PR (`posted` fingerprints, as Publisher.posted records them) stays: its
+        comment exists. The most urgent are admitted first."""
+        for findings in (outcome.inline, outcome.general):
+            order = sorted(findings, key=lambda f: (f.priority, -f.confidence))
+            keep = {id(f) for f in order if covered(posted, fingerprint(head_sha, f), f) or self.admit(f)}
+            outcome.held_back += [f for f in findings if id(f) not in keep]
+            findings[:] = [f for f in findings if id(f) in keep]
+
+
+async def load_gate(
+    github: PullRequests, repo: Repo, number: int, *, head_sha: str, author: str, budget: int | None
+) -> AdvisoryGate:
+    """The gate for a review of `head_sha`, from the bot's comments and reviews on the PR. If GitHub can't be read,
+    it's treated as a later round with nothing counted: only P0/P1 advisory findings pass, within the budget."""
+    try:
+        comments = await github.posted_comments(repo, number, author=author)
+        reviews = await github.posted_reviews(repo, number, author=author)
+    except Exception:
+        logger.warning("could not read %s/%s#%d's comments; advisory findings limited to P0/P1", repo.owner,
+                       repo.name, number, exc_info=True)  # fmt: skip
+        return AdvisoryGate(budget, later_round=True)
+    gate = AdvisoryGate(
+        budget, advisory_counts(comments), later_round=any(review.commit_sha != head_sha for review in reviews)
+    )
+    logger.info(
+        "%s/%s#%d at %s: advisory budget %s, used %s, %s round",
+        repo.owner,
+        repo.name,
+        number,
+        head_sha[:7],
+        "off" if budget is None else budget,
+        dict(gate.used) or "none",
+        "a later" if gate.later_round else "the first",
+    )
+    return gate
