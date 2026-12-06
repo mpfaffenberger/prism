@@ -192,9 +192,11 @@ Security and DRY are both `Lens` records (`review/job.py`): a kind, an agent pai
 `agents.lens_pair()`, optional run instructions, and whether a continued review re-reads the whole PR.
 Adding a lens is a prompt pair plus one line in `web/app.py: build_lenses`.
 
-**Settled mode** (`review/settled.py`, Dec 6, on by default; `PRISM_SETTLED=false` turns it off). The advisory lenses review
-fresh each push and remember nothing they said, so every push brings new advice and the thread count never
-converges: on #65, rounds added 6, 11, 18 and 19 threads (41 of 54 advisory) though every thread was resolved.
+**Settled mode** (`review/settled.py`, Dec 6, on by default; `PRISM_SETTLED=false` turns it off). The advisory lenses
+once reviewed fresh each push and remembered nothing they said, so every push brought new advice and the thread
+count never converged: on #65, rounds added 6, 11, 18 and 19 threads (41 of 54 advisory) though every thread was
+resolved. Continued advisory reviews now see only the lines changed since, and recall the earlier threads and
+rejections (below); settled mode is the coarser second line.
 A PR is *settled* when every thread the bot started is resolved (by a person, or minimized as resolved by the
 bot) and every check run on the last reviewed commit completed green (success, neutral or skipped; Prism's own
 `autoreviewer` check must be success, since its neutral is a partial review). Prism's own check counts, so a
@@ -226,13 +228,23 @@ pushes don't repeat the same suggestions.
 
 **Continued reviews: advice covers only what changed since.** The blocking reviewer (correctness and
 security) continues its conversation and re-reads every file changed since its last review in full. The
-advisory lenses (DRY, docs, tests, simplify, or the focused advisory agent) have no memory of what they
-said. On a continued review they get only the new-file lines each file changed since the last reviewed
+advisory lenses (DRY, docs, tests, simplify, or the focused advisory agent) keep no conversation of their
+own; a continued review tells them what the earlier ones said (below). On a continued review they get only the new-file lines each file changed since the last reviewed
 head, `PullRequestText.since_last_review` (the "+" lines of `diff_since_last_review`). The prompt names
 those line ranges. `pipeline.in_delta` then drops any advisory finding that lands on none of them, and
 any suggestion that touches a line outside them, before a verifier sees it. Without this, a one-line fix
 would reopen the rest of that file's diff to advice the last review already gave, and the thread count
 would grow on every push.
+
+The advisory lenses (DRY, docs, tests, simplify, or the focused advisory agent) keep no conversation, so a
+continued review tells them what earlier reviews said instead (#81). Their posted, rejected and unverified
+findings are kept in the PR's memory beside the blocking finder's, each with its kind; rejected ones carry
+over from review to review (the newest 60) until reported again. The prompt lists, for the files and kinds
+in scope, each earlier thread as GitHub shows it now: **fixed** (resolved after its code changed),
+**declined** (resolved or withdrawn with the code unchanged, or replied to by someone else without a
+change), or **open**, then what the verifier rejected or couldn't judge. The lenses don't raise again what
+was fixed, declined or rejected unless that code changed, and don't repeat what is still open. Without
+this, PR #65 drew 6, 11, 18 and 19 new threads in four rounds, every one resolved.
 
 Measured with `python -m evals.simplify` (real functions from this repo, deliberately bloated; every
 posted suggestion is applied and the full test suite run on the result). v1, 2026-11-17: **26 of 28

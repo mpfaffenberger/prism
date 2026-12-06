@@ -316,7 +316,14 @@ async def test_focused_blocking_and_advisory_route_each_kind_to_its_own_verifier
     assert ("security", "app.py") in reviewed.outcome.covered
     assert ("dry", "app.py") in reviewed.outcome.covered
     assert ("docs", "app.py") in reviewed.outcome.covered
-    assert reviewed.remember is not None and len(reviewed.remember.findings) == 1
+    assert reviewed.remember is not None
+    # The advisory findings are remembered too, each with its kind, so a continued review can recall them.
+    assert {(f["kind"], f["title"]) for f in reviewed.remember.findings} == {
+        ("correctness", "[P1] Returns bool instead of int"),
+        ("dry", "[P2] Reinvents bool conversion"),
+        ("docs", "[P3] Doc note"),
+        ("simplify", "[P3] Return the comparison directly"),
+    }
     assert [d["title"] for d in reviewed.remember.dropped] == ["False security alarm"]
 
 
