@@ -491,7 +491,11 @@ async def review_change(
                 continuation = Continuation(prior, history, head_sha, changed_since)
         progress = progress or Progress()
         skip_advisory = None
-        if continuation is not None and settled is not None:
+        # Only asked when there's something to skip: otherwise it costs GitHub reads and claims a skip that wasn't.
+        has_advisory = (
+            advisory is not None or simplifier is not None or any(spec.kind in ADVISORY_KINDS for spec in lenses)
+        )
+        if continuation is not None and settled is not None and has_advisory:
             skip_advisory = await settled(continuation.prior.head_sha, continuation.changed_since)
             if skip_advisory:
                 logger.info("%s at %s: advisory lenses skipped (%s)", conversation, head_sha[:7], skip_advisory)

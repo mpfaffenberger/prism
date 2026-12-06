@@ -141,7 +141,7 @@ class FakeGitHub:
             runs = [{"name": f"job{n}", "status": "completed", "conclusion": "success"} for n in range(100)]
             if page == 2:
                 runs = [{"name": "ci", "status": "in_progress", "conclusion": None}]
-            return httpx2.Response(200, json={"total_count": 101, "check_runs": runs if page <= 2 else []})
+            return httpx2.Response(200, json={"total_count": 101, "check_runs": runs})
         if method == "POST" and path == "/graphql":
             return self._graphql(json.loads(request.content))
         return httpx2.Response(404, json={"message": f"unexpected {method} {path}"})

@@ -5,7 +5,8 @@ push finds new things to say and the thread count never converges (#65: rounds a
 mostly advisory, although every thread was resolved each time). A PR is settled when every thread the bot started
 is resolved (by a person, or minimized as resolved by the bot) and every check run on the last reviewed head
 finished green. A small push on top of a settled PR then runs the blocking finder (correctness + security) alone; a
-large one still gets everything. Doubt (a failed read, a check still running) means not settled: run everything.
+large one still gets everything. A failed GitHub read or a check that is still running counts as not settled, so
+the full review runs.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ import logging
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 
-from autoreviewer.github import PullRequests, Repo
+from autoreviewer.github import CHECK_NAME, CheckRun, PullRequests, Repo
 from autoreviewer.review.diff import ChangedPath, select
 
 logger = logging.getLogger("autoreviewer.settled")
@@ -26,6 +27,14 @@ DEFAULT_MAX_FILES = 10
 
 GREEN = frozenset({"success", "neutral", "skipped"})
 """Check run conclusions that don't hold a PR back, as GitHub's merge box counts them."""
+
+
+def _green(run: CheckRun) -> bool:
+    """Our own check counts too (a repository without CI has only it), but only an approval: its neutral is a
+    partial review, which must not stand in for a green one."""
+    if run.status != "completed":
+        return False
+    return run.conclusion == "success" if run.name == CHECK_NAME else run.conclusion in GREEN
 
 
 @dataclass(frozen=True)
@@ -66,8 +75,9 @@ def settled_check(mode: SettledMode, github: PullRequests, repo: Repo, number: i
             logger.info("%s/%s#%d: not settled: %s", repo.owner, repo.name, number, unsettled)
             return None
         return (
-            "settled: every review thread is resolved and every check passed on the last reviewed commit, "
-            "so this small push gets only the blocking (correctness and security) review"
+            "settled: every review thread is resolved and every check run on the last reviewed commit completed "
+            "green (success, neutral or skipped), so this small push gets only the blocking (correctness and "
+            "security) review"
         )
 
     return check
@@ -77,7 +87,7 @@ async def why_unsettled(
     github: PullRequests, repo: Repo, number: int, *, previous_head: str, bot_login: str
 ) -> str | None:
     """Why the PR isn't settled, or None when it is: every thread `bot_login` started is resolved or minimized as
-    resolved, and every check run on `previous_head` (the last reviewed commit) completed green."""
+    resolved, and every check run on `previous_head` (the last reviewed commit) completed green, our own approved."""
     roots = {c.id for c in await github.posted_comments(repo, number, author=bot_login) if c.in_reply_to is None}
     threads = [t for t in await github.review_threads(repo, number) if t.root_comment_id in roots]
     if unresolved := sum(not (t.resolved or t.settled) for t in threads):
@@ -85,6 +95,6 @@ async def why_unsettled(
     runs = await github.check_runs(repo, previous_head)
     if not runs:
         return f"no check runs on {previous_head[:7]}"
-    if red := sorted(run.name for run in runs if run.status != "completed" or run.conclusion not in GREEN):
+    if red := sorted(run.name for run in runs if not _green(run)):
         return f"checks not green on {previous_head[:7]}: {', '.join(red)}"
     return None

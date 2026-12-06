@@ -11,13 +11,14 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from autoreviewer.github import CheckRun, Repo, ReviewComment
+from autoreviewer.github import CHECK_NAME, CheckRun, Repo, ReviewComment
 from autoreviewer.review.agents import advisory_agent, blocking_agent
 from autoreviewer.review.diff import ChangedPath
 from autoreviewer.review.job import (
     AdvisoryReview,
     BlockingReview,
     CheckResult,
+    Lens,
     ReviewDeps,
     finish_check,
     review_and_post,
@@ -29,7 +30,7 @@ from autoreviewer.review.settled import SettledMode, settled_check, why_unsettle
 from autoreviewer.review.workspace import Workspace
 from autoreviewer.web.config import Settings
 from autoreviewer.web.routing import PullRequestUpdated
-from tests.review_fakes import BOT, FakeGitHub, GitRepo, add_commit, git, job_deps, simplifier
+from tests.review_fakes import BOT, FakeGitHub, GitRepo, add_commit, finding, git, job_deps, lens_agents, simplifier
 
 pytestmark = pytest.mark.anyio
 
@@ -69,7 +70,7 @@ def test_only_reviewable_files_count_toward_the_limits() -> None:
 # --- whether the PR is settled ---
 
 
-def _github(tmp_path: Path) -> tuple[FakeGitHub, GitRepo]:
+def _github(tmp_path: Path, head: str = "x: int = 2\n") -> tuple[FakeGitHub, GitRepo]:
     path = tmp_path / "repo"
     path.mkdir()
     git(path, "init", "-q", "-b", "main")
@@ -78,7 +79,7 @@ def _github(tmp_path: Path) -> tuple[FakeGitHub, GitRepo]:
     git(path, "add", "-A")
     git(path, "commit", "-qm", "base")
     base = git(path, "rev-parse", "HEAD")
-    (path / "a.py").write_text("x: int = 2\n")
+    (path / "a.py").write_text(head)
     git(path, "add", "-A")
     git(path, "commit", "-qm", "head")
     repo = GitRepo(path, base, git(path, "rev-parse", "HEAD"))
@@ -100,6 +101,14 @@ async def test_settled_when_bot_threads_are_resolved_and_checks_green(tmp_path: 
     _comment(github, "someone")  # a person's own open thread isn't the bot's to wait for
     github.ci_runs[repo.head] = GREEN_CI
     assert await why_unsettled(github, REPO, NUMBER, previous_head=repo.head, bot_login=BOT) is None
+
+
+async def test_a_bot_thread_a_moderator_hid_is_still_open(tmp_path: Path) -> None:
+    github, repo = _github(tmp_path)
+    github.hidden_threads.add(_comment(github, BOT))  # minimized as spam or off-topic, not as resolved
+    github.ci_runs[repo.head] = GREEN_CI
+    reason = await why_unsettled(github, REPO, NUMBER, previous_head=repo.head, bot_login=BOT)
+    assert reason == "1 review thread(s) still open"
 
 
 async def test_an_open_bot_thread_means_not_settled(tmp_path: Path) -> None:
@@ -125,6 +134,20 @@ async def test_a_check_that_is_not_green_means_not_settled(tmp_path: Path, run: 
     github.ci_runs[repo.head] = [CheckRun("lint", "completed", "success"), run]
     reason = await why_unsettled(github, REPO, NUMBER, previous_head=repo.head, bot_login=BOT)
     assert reason is not None and reason.endswith(": ci")
+
+
+@pytest.mark.parametrize("conclusion", ["neutral", "failure"])
+async def test_our_own_check_counts_only_when_it_approved(tmp_path: Path, conclusion: str) -> None:
+    github, repo = _github(tmp_path)
+    github.ci_runs[repo.head] = [CheckRun(CHECK_NAME, "completed", conclusion)]  # a partial review, or changes asked
+    reason = await why_unsettled(github, REPO, NUMBER, previous_head=repo.head, bot_login=BOT)
+    assert reason is not None and reason.endswith(f": {CHECK_NAME}")
+
+
+async def test_a_repository_without_ci_settles_on_our_own_approval(tmp_path: Path) -> None:
+    github, repo = _github(tmp_path)
+    github.ci_runs[repo.head] = [CheckRun(CHECK_NAME, "completed", "success")]
+    assert await why_unsettled(github, REPO, NUMBER, previous_head=repo.head, bot_login=BOT) is None
 
 
 async def test_no_check_runs_at_all_means_not_settled(tmp_path: Path) -> None:
@@ -236,7 +259,8 @@ def _deps(github: FakeGitHub, tmp_path: Path, finders: Finders, mode: SettledMod
 
 
 async def test_pushes_to_a_settled_pr_get_only_the_blocking_review(tmp_path: Path) -> None:
-    github, repo = _github(tmp_path)
+    # The PR itself is over the limits: only what changed since the last review is measured.
+    github, repo = _github(tmp_path, "".join(f"x{n}: int = {n}\n" for n in range(30)))
     finders = Finders()
     deps = _deps(github, tmp_path, finders, SettledMode(max_lines=5, max_files=3))
 
@@ -274,6 +298,50 @@ async def test_with_settled_mode_off_every_push_gets_the_advisory_lenses(tmp_pat
     github.ci_runs[repo.head] = GREEN_CI
     await _push(deps, github, add_commit(repo, {"b.py": "y: int = 1\n"}))
     assert (finders.blocking_runs, finders.advisory_runs, len(finders.simplifier_prompts)) == (2, 2, 2)
+
+
+async def test_per_lens_mode_skips_the_advisory_lenses_and_keeps_security(tmp_path: Path) -> None:
+    """PRISM_FOCUSED_AGENTS=false: DRY is its own lens, and security, which blocks, is one too."""
+    github, repo = _github(tmp_path)
+    security: list[str] = []
+    dry: list[str] = []
+    advice = finding(1, path="a.py", title="Reuse x", priority=2)
+    deps = replace(
+        job_deps(github, tmp_path),
+        memory=ReviewMemory(tmp_path / "steps"),
+        settled=SettledMode(),
+        lenses=(
+            Lens("security", lens_agents([], kind="security", prompts=security)),
+            Lens("dry", lens_agents([advice], kind="dry", prompts=dry), whole_pr=False),
+        ),
+    )
+    await _push(deps, github, repo.head)
+    assert (len(security), len(dry), len(github.inline_comments)) == (1, 1, 1)
+
+    github.resolved_threads.update(t.id for t in await github.review_threads(REPO, NUMBER))
+    github.ci_runs[repo.head] = GREEN_CI
+    result = await _push(deps, github, add_commit(repo, {"a.py": "x: int = 3\n"}))
+    assert (len(security), len(dry)) == (2, 1)
+    assert "Advisory lenses skipped" in result.summary
+
+
+async def test_with_nothing_advisory_configured_github_is_not_asked_and_no_skip_is_claimed(tmp_path: Path) -> None:
+    github, repo = _github(tmp_path)
+    finders = Finders()
+    deps = replace(_deps(github, tmp_path, finders, SettledMode()), advisory=None, simplifier=None)
+    github.ci_runs[repo.head] = GREEN_CI
+    await _push(deps, github, repo.head)
+    calls: list[str] = []
+    real = github.check_runs
+
+    async def counted(repo_: Repo, sha: str) -> list[CheckRun]:
+        calls.append(sha)
+        return await real(repo_, sha)
+
+    github.check_runs = counted  # type: ignore[method-assign]
+    result = await _push(deps, github, add_commit(repo, {"b.py": "y: int = 1\n"}))
+    assert finders.blocking_runs == 2 and calls == []
+    assert "Advisory lenses skipped" not in result.summary + result.details
 
 
 # --- configuration ---
