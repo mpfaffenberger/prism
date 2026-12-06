@@ -14,7 +14,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from autoreviewer.github import PullRequestState, Repo
 from autoreviewer.review.agents import advisory_agent, blocking_agent
-from autoreviewer.review.job import AdvisoryReview, BlockingReview, Lens, Reviewed, review_change
+from autoreviewer.review.job import AdvisoryReview, BlockingReview, Lens, Reviewed, _summary, review_change
 from autoreviewer.review.memory import ReviewMemory, conversation_id
 from autoreviewer.review.pipeline import OUTSIDE_DELTA, _ranges, finder_prompt, in_delta, lens_prompt
 from autoreviewer.review.progress import Progress
@@ -189,3 +189,32 @@ async def test_continued_lens_advice_is_limited_but_blocking_findings_are_not(re
     assert sorted((f.kind, f.line) for f in second.outcome.posted) == [("correctness", 5), ("dry", 2)]
     assert [(f.kind, f.line, why) for f, why in second.outcome.rejected] == [("dry", 5, OUTSIDE_DELTA)]
     assert SCOPE in dry_prompts[-1] and SCOPE not in dry_prompts[0]
+    assert "were dropped by verification or as out of scope" in _summary(second.outcome).summary
+
+
+async def test_a_lens_that_can_block_keeps_its_full_scope_when_continuing(repo: GitRepo, tmp_path: Path) -> None:
+    """Even a blocking lens limited to the files changed since (whole_pr=False) re-reads them in full: no line scope."""
+    memory = ReviewMemory(tmp_path / "steps")
+    prompts: list[str] = []
+    security = lens_agents([finding(5)], kind="security", prompts=prompts)
+    lenses = (Lens("security", security, whole_pr=False),)
+    await _review(repo, memory, tmp_path, repo.head, agents=agents([]), lenses=lenses)
+    second = await _review(
+        repo, memory, tmp_path, add_commit(repo, {"stats.py": RETOUCHED}), agents=agents([]), lenses=lenses
+    )
+    assert [(f.kind, f.line) for f in second.outcome.posted] == [("security", 5)]  # not on a line changed since
+    assert SCOPE not in prompts[-1] and "lines changed since the last review" not in prompts[-1]
+
+
+async def test_continued_simplifications_are_limited_to_the_lines_changed_since(repo: GitRepo, tmp_path: Path) -> None:
+    memory = ReviewMemory(tmp_path / "steps")
+    prompts: list[str] = []
+    retouched = cut(start=2, end=2, replacement="    total = 0.", path="stats.py")
+    unchanged = cut(start=5, end=5, replacement="    return total / len(xs)", path="stats.py")
+    factory = simplifier([retouched, unchanged], prompts=prompts)
+    await _review(repo, memory, tmp_path, repo.head, agents=agents([]), simplifier=factory)
+    second = await _review(
+        repo, memory, tmp_path, add_commit(repo, {"stats.py": RETOUCHED}), agents=agents([]), simplifier=factory
+    )
+    assert [(f.kind, f.start_line, f.line) for f in second.outcome.posted] == [("simplify", 2, 2)]
+    assert SCOPE not in prompts[0] and SCOPE in prompts[-1] and "- stats.py: 2\n" in prompts[-1] + "\n"

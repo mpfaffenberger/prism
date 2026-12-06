@@ -590,6 +590,8 @@ async def review_change(
                             sessions=sessions,
                             deadline=deadline,
                         ),
+                        # Continuing, it read only the lines changed since, yet covers these files: a thread is
+                        # settled only once its line changed (outdated), so the code now there is in that delta.
                         [change.path for change in adv_target.reviewable],
                         label="advisory",
                     )
@@ -893,7 +895,7 @@ def _summary(outcome: Outcome) -> CheckResult:
     if simplify:
         notes += f" {len(simplify)} optional simplification(s) suggested."
     if outcome.rejected:
-        notes += f" {len(outcome.rejected)} candidate finding(s) were dropped by verification."
+        notes += f" {len(outcome.rejected)} candidate finding(s) were dropped by verification or as out of scope."
     if unchecked := outcome.unchecked:
         notes += f" The time limit left {len(unchecked)} candidate finding(s) unchecked."
     if failed := outcome.verifier_failed:

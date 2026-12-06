@@ -78,9 +78,7 @@ class PullRequestText:
 def in_delta(pr: PullRequestText, path: str, first: int, last: int) -> bool:
     """Whether a finding on lines `first`..`last` of `path` is in scope: always, unless `pr` is limited to what
     changed since the last review, and then only if one of those lines changed since."""
-    if pr.since_last_review is None:
-        return True
-    return any(first <= line <= last for line in pr.since_last_review.get(path, ()))
+    return pr.since_last_review is None or any(first <= line <= last for line in pr.since_last_review.get(path, ()))
 
 
 OUTSIDE_DELTA = "outside the lines changed since the last review"
@@ -127,7 +125,8 @@ class Outcome:
     general: list[Finding] = field(default_factory=list[Finding])
     """Confirmed, but outside the diff hunks: goes in the review body."""
     rejected: list[tuple[Finding, str]] = field(default_factory=list[tuple[Finding, str]])
-    """The verifier's verdict was "not a bug" (or the path isn't in the PR)."""
+    """The verifier's verdict was "not a bug", or the finding was dropped without one: its path isn't in the PR, or
+    it is advice outside the lines changed since the last review (OUTSIDE_DELTA)."""
     unverified: list[tuple[Finding, str]] = field(default_factory=list[tuple[Finding, str]])
     """The verifier never reached a verdict (e.g. the model server failed). Not posted, but not judged
     either: later reviews must check these again rather than treat them as rejected."""
