@@ -11,6 +11,7 @@ from pathlib import Path
 
 from autoreviewer.model_config import PrismConfig
 from autoreviewer.review.deadline import DEFAULT_SOFT_S, MAX_REVIEW_S
+from autoreviewer.review.settled import DEFAULT_MAX_FILES, DEFAULT_MAX_LINES, SettledMode
 from autoreviewer.roles import AGENT_KINDS, AGENT_ROLES, verifier_role
 from autoreviewer.roles import CONVERSATION as CONVERSATION
 from autoreviewer.roles import AgentKind as AgentKind
@@ -57,6 +58,13 @@ class Settings:
     focused_agents: bool = True
     """Run 2 focused finders (blocking: correctness+security; advisory: DRY+docs+tests+simplify) instead of
     one finder per lens, while keeping each category's own independent verifier."""
+    settled: bool = True
+    """Settled mode (see review/settled.py): once every bot thread on a PR is resolved and its checks are green, a
+    small push gets only the blocking (correctness + security) review, without the advisory lenses."""
+    settled_max_lines: int = DEFAULT_MAX_LINES
+    """A push changing more reviewable lines than this since the last review still gets the advisory lenses."""
+    settled_max_files: int = DEFAULT_MAX_FILES
+    """A push changing more reviewable files than this since the last review still gets the advisory lenses."""
     block_at_priority: int = 1
     """Confirmed findings at this priority or more urgent (0 = P0 ... 3 = P3) block the merge; 3 blocks on all."""
     soft_deadline_minutes: float = DEFAULT_SOFT_S / 60
@@ -96,6 +104,11 @@ class Settings:
     def bot_login(self) -> str:
         return f"{self.app_slug}[bot]"
 
+    @property
+    def settled_mode(self) -> SettledMode | None:
+        """The review job's settled mode, or None when it's off."""
+        return SettledMode(self.settled_max_lines, self.settled_max_files) if self.settled else None
+
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Settings:
         key_path = Path(env.get("PRISM_PRIVATE_KEY_PATH", DEFAULT_PRIVATE_KEY_PATH))
@@ -120,6 +133,9 @@ class Settings:
             block_at_priority=int(env.get("PRISM_BLOCK_AT_PRIORITY", "1")),
             simplify=parse_bool(env, "PRISM_SIMPLIFY", default=True),
             focused_agents=parse_bool(env, "PRISM_FOCUSED_AGENTS", default=True),
+            settled=parse_bool(env, "PRISM_SETTLED", default=True),
+            settled_max_lines=parse_count(env, "PRISM_SETTLED_MAX_LINES", default=DEFAULT_MAX_LINES),
+            settled_max_files=parse_count(env, "PRISM_SETTLED_MAX_FILES", default=DEFAULT_MAX_FILES),
             security=parse_bool(env, "PRISM_SECURITY", default=True),
             dry=parse_bool(env, "PRISM_DRY", default=True),
             docs=parse_bool(env, "PRISM_DOCS", default=False),
@@ -176,6 +192,16 @@ def parse_bool(env: Mapping[str, str], name: str, *, default: bool) -> bool:
     if value in _TRUE | _FALSE:
         return value in _TRUE
     raise ValueError(f"{name}={env[name]!r}: expected true/false (or 1/0, yes/no, on/off)")
+
+
+def parse_count(env: Mapping[str, str], name: str, *, default: int) -> int:
+    """A whole number >= 0, or `default` when blank. Anything else stops startup."""
+    value = env.get(name, "").strip()
+    if not value:
+        return default
+    if not value.isdigit():
+        raise ValueError(f"{name}={env[name]!r}: expected a whole number >= 0")
+    return int(value)
 
 
 def model_lanes_from(env: Mapping[str, str]) -> dict[str, int]:
