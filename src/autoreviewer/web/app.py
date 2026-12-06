@@ -427,7 +427,7 @@ def build_review_agents(
 
 def lens(kind: LensKind, agents: AgentFactory) -> Lens:
     """A lens with its production settings, for the bot and the evals alike. Security reviews the whole PR every
-    time (it can block); the others are advice: the changed files only when continuing, and at most
+    time (it can block); the others are advice: the lines changed since the last review when continuing, and at most
     MAX_ADVISORY_POSTED."""
     from autoreviewer.review.agents import security_references
     from autoreviewer.review.job import Lens
