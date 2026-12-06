@@ -121,6 +121,14 @@ def test_hold_back_admits_the_most_urgent_first() -> None:
     assert outcome.inline == [high] and outcome.held_back == [low]
 
 
+def test_hold_back_admits_the_more_confident_of_equally_urgent_findings() -> None:
+    gate = AdvisoryGate(1)
+    confident, shakier = advice(1), advice(2).model_copy(update={"confidence": 4})
+    outcome = Outcome(inline=[shakier, confident])
+    gate.hold_back(outcome, posted={}, head_sha="h")
+    assert outcome.inline == [confident] and outcome.held_back == [shakier]
+
+
 async def test_publisher_never_posts_what_the_gate_refuses(repo: GitRepo) -> None:
     github = FakeGitHub(repo)
     gate = AdvisoryGate(1)

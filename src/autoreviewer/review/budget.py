@@ -86,7 +86,7 @@ class AdvisoryGate:
             return False
         lines = self.fresh.get(finding.path, frozenset[int]())
         # A suggestion spans start_line..line: any changed line in it counts.
-        return any(line in lines for line in range(finding.start_line or finding.line, finding.line + 1))
+        return not lines.isdisjoint(range(finding.start_line or finding.line, finding.line + 1))
 
     def hold_back(self, outcome: Outcome, *, posted: Mapping[str, int], head_sha: str) -> None:
         """Before the verdict: move the advisory findings this gate refuses from `outcome`'s inline and general lists
