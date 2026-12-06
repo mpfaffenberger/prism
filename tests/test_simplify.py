@@ -135,6 +135,10 @@ async def test_a_failed_check_is_no_verdict(tmp_path: Path) -> None:
     result = await simplify(added_file(tmp_path), broken, tmp_path, Progress())
     assert result.posted == [] and result.dropped_by_checker == [] and result.rejected == []
     assert [(s.start_line, s.end_line) for s in result.unchecked] == [(2, 7)]
+    # Nor through suggest(), the bot's path, which hands its rejections to the review's memory.
+    rejected: list[tuple[Finding, str]] = []
+    assert await suggest(added_file(tmp_path), broken, tmp_path, Progress(), rejected=rejected) == []
+    assert rejected == []
 
 
 async def test_a_failing_simplifier_costs_only_the_suggestions(tmp_path: Path) -> None:
