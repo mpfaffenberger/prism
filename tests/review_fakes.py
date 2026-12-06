@@ -215,6 +215,8 @@ class FakeGitHub:
     """Make resolving or reopening a thread fail, like GitHub's GraphQL API on a bad day."""
     fail_posted_comments: int = 0
     """How many reads of the PR's comments fail (like a transient 5xx) before they work again."""
+    fail_posted_reviews: int = 0
+    """How many reads of the PR's reviews fail (like a transient 5xx) before they work again."""
     fail_dismissals: bool = False
     """Make dismissing a review fail, like a protected branch that limits who may dismiss."""
     comment_delay: float = 0.0
@@ -336,6 +338,9 @@ class FakeGitHub:
 
     async def posted_reviews(self, repo: Repo, number: int, *, author: str) -> list[PostedReview]:
         """The verdicts, ids 1-based positions in `reviews` (the empty wrappers never decide anything)."""
+        if self.fail_posted_reviews:
+            self.fail_posted_reviews -= 1
+            raise RuntimeError("502 Bad Gateway")
         return [
             PostedReview(i, r["commit_sha"], "DISMISSED" if "dismissed" in r else _STATES[r["event"]], r["body"])
             for i, r in enumerate(self.reviews, start=1)

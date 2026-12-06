@@ -143,10 +143,14 @@ async def test_load_gate_counts_the_prs_comments_and_tells_a_later_round(repo: G
     assert (await load_gate(github, REPO, 7, head_sha=repo.head, author=BOT, budget=10)).later_round
 
 
-async def test_load_gate_limits_advice_to_p0_p1_when_github_cant_be_read(repo: GitRepo) -> None:
-    github = FakeGitHub(repo, fail_posted_comments=1)
+@pytest.mark.parametrize("failing", ["fail_posted_comments", "fail_posted_reviews"])
+async def test_load_gate_limits_advice_to_p0_p1_when_github_cant_be_read(repo: GitRepo, failing: str) -> None:
+    github = FakeGitHub(repo)
+    publisher = Publisher(github, REPO, 7, head_sha=repo.head, author=BOT, block_at=1)
+    await publisher(advice(1, path="stats.py"))  # a comment the failed read can't count
+    setattr(github, failing, 1)
     gate = await load_gate(github, REPO, 7, head_sha=repo.head, author=BOT, budget=10)
-    assert gate.later_round and gate.fresh is None
+    assert gate.later_round and gate.used == Counter()
     assert not gate.admit(advice(1)) and gate.admit(advice(1, priority=1))
 
 
@@ -166,6 +170,14 @@ def test_the_budget_setting() -> None:
     with pytest.raises(ValueError, match="PRISM_ADVISORY_BUDGET"):
         advisory_budget_from({"PRISM_ADVISORY_BUDGET": "ten"})
     assert Settings.advisory_budget == DEFAULT_ADVISORY_BUDGET
+
+
+def test_the_bot_reads_its_budget_from_its_env() -> None:
+    env = {"GITHUB_APP_ID": "1", "GITHUB_APP_SLUG": "s", "GITHUB_WEBHOOK_SECRET": "w", "BOODLETON_API_KEY": "b",
+           "PRISM_PRIVATE_KEY_PATH": __file__}  # fmt: skip
+    assert Settings.from_env(env).advisory_budget == 10
+    assert Settings.from_env({**env, "PRISM_ADVISORY_BUDGET": "3"}).advisory_budget == 3
+    assert Settings.from_env({**env, "PRISM_ADVISORY_BUDGET": "off"}).advisory_budget is None
 
 
 # End to end: two pushes, through the job.
