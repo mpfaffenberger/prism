@@ -224,7 +224,7 @@ def test_rejected_advice_is_remembered_and_carried_until_reported_again() -> Non
         ("dry", "New rejection"),
         ("dry", "Older rejection"),
     ]
-    assert [r["title"] for r in remembered.unverified] == ["Verifier died"]
+    assert remembered.unverified == [{"kind": "tests", "path": "a.py", "line": 1, "title": "Verifier died"}]
 
     # Named again this time, but out of this review's scope: no verdict, so the earlier one is kept.
     # So is one on lines that didn't change since the last review (#84): neither is remembered as a rejection.
@@ -499,3 +499,41 @@ async def test_a_continued_review_tells_each_separate_advisory_lens_what_earlier
     await review_at(add_commit(repo, {"a.py": "a = 3\nparse = int\nparse2 = int\n"}))
     assert "What earlier reviews" not in prompts[0]
     assert "What earlier reviews" in prompts[1] and "- [dry] a.py:2 Two parsers: " in prompts[1]
+
+
+async def test_the_earlier_threads_are_read_once_per_review(tmp_path: Path) -> None:
+    """However many advisory passes run (the focused agent, a separate lens, the simplifier): one read of GitHub."""
+    repo = _repo(tmp_path)
+    github = FakeGitHub(repo)
+    memory = ReviewMemory(tmp_path / "memory")
+    reads: list[int] = []
+    prompts: list[str] = []
+
+    async def earlier() -> list[EarlierThread]:
+        reads.append(1)
+        return [EarlierThread("dry", "a.py", 1, "Old advice", "declined")]
+
+    def advisory(_workspace: Workspace) -> AdvisoryReview:
+        empty = AdvisoryReport(findings=[], suggestions=[], reviewed=[])
+        return AdvisoryReview(
+            finder=Agent(_scripted(empty, prompts), output_type=AdvisoryReport),
+            kinds=("dry",),
+            verifiers={"dry": _verdict(True, "ok")},
+        )
+
+    async def review_at(head: str) -> None:
+        state = PullRequestState(head, repo.base, "open", False, "Parsers", "")
+        result = await review_change(
+            reader=github, source=Source(repo), agents=correctness([]), advisory=advisory,
+            lenses=(Lens("docs", lens_agents([], kind="docs", prompts=prompts), whole_pr=False),),
+            simplifier=simplifier([], prompts=prompts), work_dir=tmp_path, repo=REPO, number=9, state=state,
+            head_sha=head, memory=memory, lens_version="v", earlier=earlier,
+        )  # fmt: skip
+        assert isinstance(result, Reviewed) and result.remember is not None
+        memory.remember(conversation_id(REPO, 9), result.remember)
+
+    await review_at(repo.head)
+    assert reads == []  # a fresh review has nothing to recall
+    await review_at(add_commit(repo, {"a.py": "a = 3\nparse = int\nparse2 = int\n"}))
+    assert reads == [1]
+    assert sum("Old advice" in prompt for prompt in prompts) == 1  # the dry agent's; docs and simplify filter it out

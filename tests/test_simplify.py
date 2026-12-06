@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic_ai.models.function import FunctionModel
+from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from autoreviewer.review.agents import simplify_agent, simplify_checker_agent
 from autoreviewer.review.deadline import Deadline
@@ -19,7 +21,7 @@ from autoreviewer.review.job import review_and_post
 from autoreviewer.review.pipeline import PullRequestText
 from autoreviewer.review.progress import Progress
 from autoreviewer.review.render import comment_body
-from autoreviewer.review.schemas import Finding
+from autoreviewer.review.schemas import Finding, SimplifyVerdict
 from autoreviewer.review.simplify import Simplifier, simplify, suggest
 from autoreviewer.review.workspace import Workspace
 from autoreviewer.web.routing import PullRequestUpdated
@@ -119,6 +121,20 @@ async def test_the_full_accounting_counts_every_drop(tmp_path: Path) -> None:
         "overlaps another suggestion",
     ]
     assert [(s.start_line, s.end_line) for s in result.dropped_by_checker] == [(2, 7)]
+
+
+async def test_a_failed_check_is_no_verdict(tmp_path: Path) -> None:
+    """A checker that raises leaves the suggestion unposted, but never as turned down: that would be remembered as
+    rejected (SimplifyRun.rejected) and keep a continued review from proposing it again."""
+
+    def down(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        raise RuntimeError("model server down")
+
+    working = simplifier([cut()])(Workspace(tmp_path, "b", "h"))
+    broken = replace(working, check=Agent(FunctionModel(down), output_type=SimplifyVerdict))
+    result = await simplify(added_file(tmp_path), broken, tmp_path, Progress())
+    assert result.posted == [] and result.dropped_by_checker == [] and result.rejected == []
+    assert [(s.start_line, s.end_line) for s in result.unchecked] == [(2, 7)]
 
 
 async def test_a_failing_simplifier_costs_only_the_suggestions(tmp_path: Path) -> None:

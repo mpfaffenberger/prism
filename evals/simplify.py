@@ -76,7 +76,7 @@ async def run_case(case: Case, simplifier: SimplifierFactory, work: Path) -> Res
     return Result(
         name=case.name,
         clean=case.clean,
-        proposed=len(found) + dropped_by_code + dropped_by_checker,
+        proposed=len(found) + dropped_by_code + dropped_by_checker + len(run.unchecked),
         dropped_by_code=dropped_by_code,
         dropped_by_checker=dropped_by_checker,
         posted=len(found),
