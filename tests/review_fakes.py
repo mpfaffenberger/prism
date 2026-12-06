@@ -15,6 +15,8 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, Tool
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from autoreviewer.github import (
+    CHECK_NAME,
+    CheckRun,
     CommitNotFound,
     Comparison,
     Conclusion,
@@ -226,6 +228,9 @@ class FakeGitHub:
     check_attempts: int = 0
     fail_get_pull: bool = False
     fail_reactions: bool = False
+    ci_runs: dict[str, list[CheckRun]] = field(default_factory=dict[str, list[CheckRun]])
+    """Other Apps' check runs (CI), by commit; the bot's own come from `checks`."""
+    fail_check_runs: bool = False
 
     async def get_pull(self, repo: Repo, number: int) -> PullRequestState:
         if self.fail_get_pull:
@@ -333,6 +338,13 @@ class FakeGitHub:
             for i, c in enumerate(self.review_comments, start=1)
             if c.get("in_reply_to") is None
         ]
+
+    async def check_runs(self, repo: Repo, sha: str) -> list[CheckRun]:
+        """CI's runs on `sha`, then the bot's latest check run there, like GitHub's `filter=latest`."""
+        if self.fail_check_runs:
+            raise RuntimeError("502 Bad Gateway")
+        own = [CheckRun(CHECK_NAME, c["status"], c.get("conclusion")) for c in self.checks if c["head_sha"] == sha]
+        return [*self.ci_runs.get(sha, []), *own[-1:]]
 
     async def posted_reviews(self, repo: Repo, number: int, *, author: str) -> list[PostedReview]:
         """The verdicts, ids 1-based positions in `reviews` (the empty wrappers never decide anything)."""
