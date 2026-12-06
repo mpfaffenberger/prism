@@ -289,6 +289,21 @@ async def test_pushes_to_a_settled_pr_get_only_the_blocking_review(tmp_path: Pat
     assert "Advisory lenses skipped" not in result.summary
 
 
+@pytest.mark.parametrize("only", ["advisory", "simplifier"])
+async def test_each_advisory_pass_alone_is_skipped_on_a_settled_pr(tmp_path: Path, only: str) -> None:
+    """The focused default has the advisory finder and no simplifier; per-lens mode may have only the simplifier."""
+    github, repo = _github(tmp_path)
+    finders = Finders()
+    deps = _deps(github, tmp_path, finders, SettledMode())
+    deps = replace(deps, simplifier=None) if only == "advisory" else replace(deps, advisory=None)
+    await _push(deps, github, repo.head)
+    github.resolved_threads.update(t.id for t in await github.review_threads(REPO, NUMBER))
+    github.ci_runs[repo.head] = GREEN_CI
+    result = await _push(deps, github, add_commit(repo, {"b.py": "y: int = 1\n"}))
+    assert (finders.advisory_runs, len(finders.simplifier_prompts)) == ((1, 0) if only == "advisory" else (0, 1))
+    assert "Advisory lenses skipped" in result.summary
+
+
 async def test_with_settled_mode_off_every_push_gets_the_advisory_lenses(tmp_path: Path) -> None:
     github, repo = _github(tmp_path)
     finders = Finders()
