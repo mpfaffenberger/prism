@@ -75,6 +75,13 @@ def test_no_lifetime_cap_when_the_budget_is_off() -> None:
     assert gate.admit(advice(1))
 
 
+def test_a_budget_of_zero_posts_no_advice() -> None:
+    """0 is a budget, not "off" (None)."""
+    gate = AdvisoryGate(0)
+    assert gate.admit(advice(1)) is False
+    assert gate.admit(advice(1, kind="correctness", priority=3)) is True
+
+
 def test_after_the_first_round_only_urgent_advice_or_lines_the_latest_push_changed() -> None:
     gate = AdvisoryGate(10, later_round=True, fresh={"a.py": frozenset({4, 5})})
     assert gate.admit(advice(4)) is True  # P2 on a changed line
@@ -98,11 +105,12 @@ def test_hold_back_moves_refused_advice_out_of_the_verdict_but_keeps_it_reported
     blocking = advice(2, kind="correctness", priority=1)
     over = advice(3)
     general = advice(50, kind="docs")
-    outcome = Outcome(inline=[already, blocking, over], general=[general])
+    outside = advice(60)  # outside the hunks: never seen by the publisher, only here
+    outcome = Outcome(inline=[already, blocking, over], general=[general, outside])
     gate.hold_back(outcome, posted={fingerprint(head, already): 2}, head_sha=head)
     assert outcome.inline == [already, blocking]  # its comment exists already, and blocking stays
     assert outcome.general == [general]  # docs has its own budget
-    assert outcome.held_back == [over]
+    assert outcome.held_back == [over, outside]
     assert over in outcome.reported  # never makes an old thread of its kind look fixed
 
 
@@ -225,7 +233,15 @@ async def test_the_first_round_posts_within_the_budget(tmp_path: Path) -> None:
     )
     assert len(github.review_comments) == 3  # 5 a round, but 3 over the PR's life
     assert "1 advisory finding(s) held back by the PR's advisory budget" in result.summary
-    assert len(github.reviews) == 1 and "Dup" not in github.reviews[0]["body"]  # nor listed in the verdict
+    assert len(github.reviews) == 1 and github.reviews[0]["comments"] == []  # nor posted with the verdict
+
+
+async def test_a_budget_of_zero_posts_no_advice_end_to_end(tmp_path: Path) -> None:
+    github = FakeGitHub(_repo(tmp_path))
+    await review_and_post(
+        _deps(github, tmp_path, [1, 2], budget=0), PullRequestUpdated(1, "o", "r", 7, github.repo.head)
+    )
+    assert github.review_comments == [] and github.reviews[0]["comments"] == []
 
 
 async def test_a_later_push_posts_advice_only_on_lines_it_changed(tmp_path: Path) -> None:
