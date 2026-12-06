@@ -213,10 +213,10 @@ pushes don't repeat the same suggestions.
 **Continued reviews: advice covers only what changed since.** The blocking reviewer (correctness and
 security) continues its conversation and re-reads every file changed since its last review in full. The
 advisory lenses (DRY, docs, tests, simplify, or the focused advisory agent) have no memory of what they
-said, so on a continued review they get only the new-file lines each file changed since the last reviewed
-head (`PullRequestText.since_last_review`, the "+" lines of `diff_since_last_review`): the prompt names
-those line ranges, and `pipeline.in_delta` drops any advisory finding that lands on none of them, and
-any suggestion that touches a line outside them, before a verifier sees it. Otherwise a one-line fix
+said. On a continued review they get only the new-file lines each file changed since the last reviewed
+head, `PullRequestText.since_last_review` (the "+" lines of `diff_since_last_review`). The prompt names
+those line ranges. `pipeline.in_delta` then drops any advisory finding that lands on none of them, and
+any suggestion that touches a line outside them, before a verifier sees it. Without this, a one-line fix
 would reopen the rest of that file's diff to advice the last review already gave, and the thread count
 would grow on every push.
 
