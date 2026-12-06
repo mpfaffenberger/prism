@@ -149,9 +149,10 @@ async def test_load_gate_limits_advice_to_p0_p1_when_github_cant_be_read(repo: G
     publisher = Publisher(github, REPO, 7, head_sha=repo.head, author=BOT, block_at=1)
     await publisher(advice(1, path="stats.py"))  # a comment the failed read can't count
     setattr(github, failing, 1)
-    gate = await load_gate(github, REPO, 7, head_sha=repo.head, author=BOT, budget=10)
+    gate = await load_gate(github, REPO, 7, head_sha=repo.head, author=BOT, budget=1)
     assert gate.later_round and gate.used == Counter()
     assert not gate.admit(advice(1)) and gate.admit(advice(1, priority=1))
+    assert not gate.admit(advice(2, priority=1))  # the budget still holds
 
 
 async def test_lines_changed_since_previous(repo: GitRepo, tmp_path: Path) -> None:
