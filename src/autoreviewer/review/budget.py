@@ -57,6 +57,9 @@ class AdvisoryGate:
     """The bot has already reviewed another commit of this PR."""
     fresh: Mapping[str, frozenset[int]] | None = None
     """New-file lines the latest push changed, by path; None when that can't be told."""
+    head_sha: str = ""
+    posted: Mapping[str, int] = field(default_factory=dict[str, int])
+    """Fingerprints on `head_sha` already posted (Publisher.posted, the same live mapping): their comments exist."""
     _decided: dict[_Key, bool] = field(default_factory=dict[_Key, bool])
 
     def admit(self, finding: Finding) -> bool:
@@ -87,13 +90,13 @@ class AdvisoryGate:
             self.fresh, finding.path, finding.start_line or finding.line, finding.line
         )
 
-    def hold_back(self, outcome: Outcome, *, posted: Mapping[str, int], head_sha: str) -> None:
-        """Before the verdict: move the advisory findings this gate refuses from `outcome`'s inline and general lists
-        to `held_back`. One already on the PR (`posted` fingerprints, as Publisher.posted records them) stays: its
-        comment exists. The publisher spent its share of the budget in the order findings were confirmed; the rest
+    def hold_back(self, outcome: Outcome) -> None:
+        """Before the review is remembered and its verdict posted: move the advisory findings this gate refuses from
+        `outcome`'s inline and general lists to `held_back`. One already on the PR (`posted`) stays: its comment
+        exists. The publisher spent its share of the budget in the order findings were confirmed; the rest
         (the publisher never asked about them) are admitted here, most urgent first, inline and general alike."""
-        order = sorted([*outcome.inline, *outcome.general], key=lambda f: (f.priority, -f.confidence))
-        keep = {id(f) for f in order if covered(posted, fingerprint(head_sha, f), f) or self.admit(f)}
+        order = sorted(outcome.posted, key=lambda f: (f.priority, -f.confidence))
+        keep = {id(f) for f in order if covered(self.posted, fingerprint(self.head_sha, f), f) or self.admit(f)}
         for findings in (outcome.inline, outcome.general):
             outcome.held_back += [f for f in findings if id(f) not in keep]
             findings[:] = [f for f in findings if id(f) in keep]
@@ -110,9 +113,12 @@ async def load_gate(
     except Exception:
         logger.warning("could not read %s/%s#%d's comments; advisory findings limited to P0/P1", repo.owner,
                        repo.name, number, exc_info=True)  # fmt: skip
-        return AdvisoryGate(budget, later_round=True)
+        return AdvisoryGate(budget, later_round=True, head_sha=head_sha)
     gate = AdvisoryGate(
-        budget, advisory_counts(comments), later_round=any(review.commit_sha != head_sha for review in reviews)
+        budget,
+        advisory_counts(comments),
+        later_round=any(review.commit_sha != head_sha for review in reviews),
+        head_sha=head_sha,
     )
     logger.info(
         "%s/%s#%d at %s: advisory budget %s, used %s, %s round",

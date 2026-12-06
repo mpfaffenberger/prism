@@ -15,9 +15,9 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from autoreviewer.github import PostedComment, Repo
 from autoreviewer.review.budget import AdvisoryGate, advisory_counts, load_gate
 from autoreviewer.review.job import AdvisoryReview, ReviewDeps, review_and_post
-from autoreviewer.review.memory import ReviewMemory
+from autoreviewer.review.memory import ReviewMemory, conversation_id
 from autoreviewer.review.pipeline import Outcome
-from autoreviewer.review.posting import Publisher, fingerprint, inline_comment
+from autoreviewer.review.posting import Publisher, answer_markers, fingerprint, inline_comment
 from autoreviewer.review.schemas import AdvisoryFinding, AdvisoryReport, Finding, Verification
 from autoreviewer.web.config import DEFAULT_ADVISORY_BUDGET, Settings, advisory_budget_from
 from autoreviewer.web.routing import PullRequestUpdated
@@ -54,8 +54,11 @@ def test_counts_only_the_bots_advisory_finding_comments_by_kind() -> None:
         comment(advice(4, kind="correctness", priority=1), 4),  # blocking: never budgeted
         comment(advice(5), 5, reply_to=1),  # a reply isn't a finding
         PostedComment("a.py", 6, "a plain answer", 6),
+        PostedComment("a.py", None, comment(advice(7), 7).body, 7),  # outdated: posted all the same
+        comment(advice(8), 8),
+        PostedComment("a.py", 8, "No longer applies.\n\n" + answer_markers(8, withdrawn=True), 9, 8),  # withdrawn
     ]
-    assert advisory_counts(comments) == Counter({"dry": 2, "simplify": 1})
+    assert advisory_counts(comments) == Counter({"dry": 4, "simplify": 1})
 
 
 def test_each_advisory_category_posts_at_most_its_budget_over_the_prs_life() -> None:
@@ -107,7 +110,8 @@ def test_hold_back_moves_refused_advice_out_of_the_verdict_but_keeps_it_reported
     general = advice(50, kind="docs")
     outside = advice(60)  # outside the hunks: never seen by the publisher, only here
     outcome = Outcome(inline=[already, blocking, over], general=[general, outside])
-    gate.hold_back(outcome, posted={fingerprint(head, already): 2}, head_sha=head)
+    gate.head_sha, gate.posted = head, {fingerprint(head, already): 2}
+    gate.hold_back(outcome)
     assert outcome.inline == [already, blocking]  # its comment exists already, and blocking stays
     assert outcome.general == [general]  # docs has its own budget
     assert outcome.held_back == [over, outside]
@@ -118,7 +122,7 @@ def test_hold_back_admits_the_most_urgent_first() -> None:
     gate = AdvisoryGate(1)
     low, high = advice(1, priority=3), advice(2, priority=2)
     outcome = Outcome(inline=[low, high])
-    gate.hold_back(outcome, posted={}, head_sha="h")
+    gate.hold_back(outcome)
     assert outcome.inline == [high] and outcome.held_back == [low]
 
 
@@ -126,7 +130,7 @@ def test_hold_back_admits_by_urgency_across_inline_and_general() -> None:
     gate = AdvisoryGate(1)
     inline, general = advice(1, priority=3), advice(50, priority=1)
     outcome = Outcome(inline=[inline], general=[general])
-    gate.hold_back(outcome, posted={}, head_sha="h")
+    gate.hold_back(outcome)
     assert outcome.general == [general] and outcome.inline == [] and outcome.held_back == [inline]
 
 
@@ -134,7 +138,7 @@ def test_hold_back_admits_the_more_confident_of_equally_urgent_findings() -> Non
     gate = AdvisoryGate(1)
     confident, shakier = advice(1), advice(2).model_copy(update={"confidence": 4})
     outcome = Outcome(inline=[shakier, confident])
-    gate.hold_back(outcome, posted={}, head_sha="h")
+    gate.hold_back(outcome)
     assert outcome.inline == [confident] and outcome.held_back == [shakier]
 
 
@@ -255,6 +259,8 @@ async def test_the_first_round_posts_within_the_budget(tmp_path: Path) -> None:
     assert len(github.review_comments) == 3  # 5 a round, but 3 over the PR's life
     assert "1 advisory finding(s) held back by the PR's advisory budget" in result.summary
     assert len(github.reviews) == 1 and github.reviews[0]["comments"] == []  # nor posted with the verdict
+    remembered = ReviewMemory(tmp_path / "steps").last(conversation_id(REPO, 7))
+    assert remembered is not None and len(remembered.findings) == 3  # nor remembered as posted
 
 
 async def test_a_budget_of_zero_posts_no_advice_end_to_end(tmp_path: Path) -> None:

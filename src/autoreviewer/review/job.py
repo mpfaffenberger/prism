@@ -733,6 +733,10 @@ async def review_change(
         for kind in advisory_spec.kinds:
             caps[kind] = advisory_spec.max_posted
     outcome.uncover(kind for kind, cap in caps.items() if sum(f.kind == kind for f in outcome.reported) >= cap)
+    if advisory_gate is not None:
+        # The PR's advisory budget (#79): advice the publisher refused stays out of the verdict, and out of what
+        # this review remembers as posted (a later review is told not to repeat what it posted).
+        advisory_gate.hold_back(outcome)
     # A review cut short isn't continued from: files it never read wouldn't count as "changed since".
     remember = None
     if memory is not None and not outcome.cut_short:
@@ -878,6 +882,7 @@ async def _review(
         deadline=deadline,
         admit=gate.admit,
     )
+    gate.posted = publisher.posted  # live: hold_back keeps what was posted
     try:
         result = await _unless_superseded(
             deps,
@@ -943,8 +948,6 @@ async def _review(
     result.outcome.standing = await publisher.standing()
     # A lens that failed after posting: its comments are on the PR, so the verdict counts them (#43's review).
     result.outcome.absorb(Outcome(inline=[f for f in publisher.findings if f not in result.outcome.posted]))
-    # The PR's advisory budget: what the publisher held back stays out of the verdict too.
-    gate.hold_back(result.outcome, posted=publisher.posted, head_sha=pull.head_sha)
     previous = await post_review(
         deps.github,
         repo,
