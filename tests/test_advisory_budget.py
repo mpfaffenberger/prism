@@ -88,6 +88,7 @@ def test_after_the_first_round_only_urgent_advice_or_lines_the_latest_push_chang
     assert gate.admit(advice(7, priority=1)) is True  # P1 anywhere
     assert gate.admit(advice(7, path="b.py")) is False  # a file the push didn't touch
     assert gate.admit(advice(9, kind="simplify", start=5)) is True  # a suggestion spanning a changed line
+    assert gate.admit(advice(7, kind="lint", priority=3)) is True  # ruff-proven: an unused import no push touched
     # Can't tell what the push changed: only P0/P1.
     unknown = AdvisoryGate(10, later_round=True)
     assert unknown.admit(advice(4)) is False and unknown.admit(advice(4, priority=0)) is True

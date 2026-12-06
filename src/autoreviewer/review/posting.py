@@ -11,7 +11,7 @@ import asyncio
 import hashlib
 import logging
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import replace
 from typing import cast
 
@@ -120,15 +120,21 @@ def withdrawals(comments: Iterable[PostedComment]) -> tuple[Withdrawal, ...]:
     return tuple(found)
 
 
+def finding_comments(comments: Iterable[PostedComment]) -> Iterator[tuple[PostedComment, re.Match[str]]]:
+    """The bot's finding comments (the first comment of a thread, ending with a finding marker), each with its
+    marker, wherever GitHub shows them (outdated too)."""
+    for comment in comments:
+        if comment.in_reply_to is None and (match := finding_marker(comment.body)):
+            yield comment, match
+
+
 def blocking_findings(comments: Iterable[PostedComment], block_at: int) -> list[tuple[PostedComment, re.Match[str]]]:
     """The bot's finding comments that block a merge, wherever GitHub shows them (outdated too), each with its
     marker. Withdrawn ones included: the caller decides what clears one."""
     return [
         (comment, match)
-        for comment in comments
-        if comment.in_reply_to is None
-        and (match := finding_marker(comment.body))
-        and blocks_at(match[3], int(match[2]), block_at)
+        for comment, match in finding_comments(comments)
+        if blocks_at(match[3], int(match[2]), block_at)
     ]
 
 

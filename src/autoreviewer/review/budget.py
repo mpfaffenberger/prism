@@ -6,9 +6,10 @@ many again. On top of it, over a PR's whole life:
 - each advisory category posts at most `budget` findings, counted from the bot's own finding comments on the PR
   (their marker records the kind). `budget` is PRISM_ADVISORY_BUDGET (web/config.py, 10 by default);
 - after the first round (the bot has reviewed another commit of the PR), an advisory finding is posted only if it is
-  P0/P1 or on a line changed since the last review. If that can't be told (no continued review), only P0/P1 pass.
-  On a continued review, the advisory lenses already drop findings off those lines before verifying them
-  (pipeline.in_delta, #78); this gate also covers the rounds that can't continue, and the lifetime budget.
+  P0/P1, a linter's (`lint`), or on a line changed since the last review. If that can't be told (no continued
+  review), only the first two pass. On a continued review, the advisory lenses already drop findings off those lines
+  before verifying them (pipeline.in_delta, #78); this gate also covers the rounds that can't continue, and the
+  lifetime budget.
 
 Blocking kinds (correctness, security, types) are never held back. Decided by code, never by a model.
 """
@@ -22,13 +23,16 @@ from dataclasses import dataclass, field
 
 from autoreviewer.github import PostedComment, PullRequests, Repo
 from autoreviewer.review.pipeline import Outcome
-from autoreviewer.review.posting import covered, finding_marker, fingerprint
+from autoreviewer.review.posting import covered, finding_comments, fingerprint
 from autoreviewer.review.schemas import ADVISORY_KINDS, Finding
 
 logger = logging.getLogger("autoreviewer.budget")
 
 URGENT = 1
 """After the first round, an advisory finding this urgent (P0, P1) passes wherever it is."""
+TOOL_PROVEN = frozenset({"lint"})
+"""Advisory kinds a tool proves (ruff), which pass wherever they are too: an unused import is often on a line no
+push touched (deleting its last use leaves it), and a linter's finding doesn't churn between rounds."""
 
 _Key = tuple[str, str, int, int]
 
@@ -36,13 +40,7 @@ _Key = tuple[str, str, int, int]
 def advisory_counts(comments: Iterable[PostedComment]) -> Counter[str]:
     """How many finding comments the bot has posted on the PR in each advisory category, wherever GitHub shows them
     now (outdated, resolved and withdrawn ones too: they were posted). Replies aren't findings."""
-    return Counter(
-        kind
-        for comment in comments
-        if comment.in_reply_to is None
-        and (match := finding_marker(comment.body))
-        and (kind := match[3]) in ADVISORY_KINDS
-    )
+    return Counter(match[3] for _, match in finding_comments(comments) if match[3] in ADVISORY_KINDS)
 
 
 @dataclass
@@ -75,7 +73,8 @@ class AdvisoryGate:
         return self._decided[key]
 
     def _refusal(self, finding: Finding) -> str | None:
-        if self.later_round and finding.priority > URGENT and not self._on_fresh_line(finding):
+        anywhere = finding.priority <= URGENT or finding.kind in TOOL_PROVEN
+        if self.later_round and not anywhere and not self._on_fresh_line(finding):
             return "after the first round, only P0/P1 or lines the latest push changed"
         if self.budget is not None and self.used[finding.kind] >= self.budget:
             return f"the PR's {finding.kind} budget of {self.budget} is used up"
@@ -91,7 +90,8 @@ class AdvisoryGate:
     def hold_back(self, outcome: Outcome, *, posted: Mapping[str, int], head_sha: str) -> None:
         """Before the verdict: move the advisory findings this gate refuses from `outcome`'s inline and general lists
         to `held_back`. One already on the PR (`posted` fingerprints, as Publisher.posted records them) stays: its
-        comment exists. The most urgent are admitted first."""
+        comment exists. The publisher spent its share of the budget in the order findings were confirmed; the rest
+        (the publisher never asked about them) are admitted here, most urgent first."""
         for findings in (outcome.inline, outcome.general):
             order = sorted(findings, key=lambda f: (f.priority, -f.confidence))
             keep = {id(f) for f in order if covered(posted, fingerprint(head_sha, f), f) or self.admit(f)}

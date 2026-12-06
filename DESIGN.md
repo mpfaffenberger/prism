@@ -174,7 +174,8 @@ findings again: PR #65's rounds added 6, then 11, 18 and 19 new threads, 41 of i
 was resolved. On top of the per-review caps, each advisory category (DRY, docs, tests, simplify, lint) posts at most
 `PRISM_ADVISORY_BUDGET` (10) findings over the PR's life, counted from the bot's finding comments on the PR (their
 marker records the kind); `off` removes the lifetime cap. After the first round (the bot has reviewed another commit
-of the PR), an advisory finding is posted only if it is P0/P1 or on a line changed since the last review (the
+of the PR), an advisory finding is posted only if it is P0/P1, a linter's unused import (`lint`, proven by ruff and
+often on a line no push touched), or on a line changed since the last review (the
 continued review's delta); when that can't be told (no review to continue, or GitHub unreadable), only P0/P1 pass.
 On a continued review the advisory lenses already drop advice off those lines before verifying it (`in_delta`).
 The gate applies where findings are posted, early comments and the verdict alike; a held-back finding still counts
@@ -326,7 +327,8 @@ Unused imports (`F401`) are the other exception to "lines the PR adds": deleting
 leaves the import line untouched. So an unused import anywhere in a changed file is reported when the
 same message isn't already raised at the merge-base, where ruff is run on `git show base:path`. New,
 copied and renamed files have no base, so every unused import in them counts. These are P3 `lint`
-findings and never block (`ADVISORY_KINDS`): failing the build is CI's job. The lens prompts tell
+findings and never block (`ADVISORY_KINDS`): failing the build is CI's job. They count against the PR's advisory
+budget like other advice, but pass its later-round line rule. The lens prompts tell
 correctness and DRY to leave them alone; correctness once posted one as a blocking P1.
 A type *checker* (`ty`) would need the PR's dependencies installed, which means running the PR's
 build code, so it waits for the sandbox.
