@@ -15,7 +15,8 @@ SKIPPED_PATTERNS = (
     "vendor/*", "*/vendor/*", "node_modules/*", "*/node_modules/*", "third_party/*", "*/third_party/*",
 )  # fmt: skip
 
-_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+"""A hunk header: old start, old count, new start, new count (a count left out is 1)."""
 
 
 @dataclass(frozen=True)
@@ -101,7 +102,7 @@ def _new_side_lines(patch: str) -> Iterable[tuple[int | None, str]]:
     line = 0
     for raw in patch.splitlines():
         if match := _HUNK.match(raw):
-            line = int(match.group(1))
+            line = int(match.group(3))
             yield None, raw
         elif raw.startswith("-"):
             yield None, raw
@@ -130,16 +131,13 @@ def annotate_git_diff(text: str) -> str:
         if raw.startswith("diff --git "):
             in_hunk = False
         elif match := _HUNK.match(raw):
-            line, in_hunk = int(match.group(1)), True
+            line, in_hunk = int(match.group(3)), True
         elif in_hunk and raw[:1] in ("+", " "):
             out.append(f"{line:>6} {raw}")
             line += 1
             continue
         out.append(f"       {raw}")
     return "\n".join(out)
-
-
-_OLD_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 @dataclass(frozen=True)
@@ -166,7 +164,7 @@ def _moves(diff: str) -> dict[str, _Moved]:
         if raw.startswith("diff --git "):
             flush()
             old, new, deleted, in_hunks, hunks = None, None, False, False, []
-        elif match := _OLD_HUNK.match(raw):
+        elif match := _HUNK.match(raw):
             a, b, c, d = match.groups()
             hunks.append((int(a), 1 if b is None else int(b), int(c), 1 if d is None else int(d)))
             in_hunks = True

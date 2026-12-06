@@ -441,7 +441,9 @@ async def review_change(
     With `memory`, a head that adds commits on top of the last reviewed one continues that review's
     conversation. A moved merge-base, a force-push or a changed prompt or model starts a new conversation,
     but carries the last review's findings (re-anchored to this head) into it; only a first review, or the
-    same head again, starts from nothing. How each review started is logged (memory.STARTS_LOG).
+    same head again, starts from nothing. How each review that reaches the models started is logged
+    (memory.STARTS_LOG); early returns (nothing to review, too large) and runs without memory (overflow,
+    on-demand) leave no line.
 
     Returns the findings (plus what to remember, which the caller saves only once it knows the PR is
     still open), or a CheckResult when there is nothing to review or it is too large. Shared by the bot's
@@ -672,7 +674,7 @@ async def review_change(
         else "carried the last review's findings"
         if carried
         else "fresh review",
-        f" ({', '.join(reasons)})" if reasons and not continuation else "",
+        f" ({', '.join(reasons)})" if reasons else "",
     )
     blocking_lenses = {
         "blocking" if blocking is not None else "reviewer",
@@ -778,7 +780,7 @@ def _start_entry(
         "base": base,
         "attempt": attempt,  # a recovered attempt logs again under the same id
         "mode": "continued" if continuation else "carried" if carried else "fresh",
-        "reasons": [] if continuation else list(reasons),
+        "reasons": list(reasons),  # empty when continued: only a resumable start has none
         "prior_head": prior.head_sha if prior else None,
         "prior_base": prior.base_sha if prior else None,
         "carried": (
