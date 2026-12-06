@@ -61,10 +61,10 @@ class Settings:
     """Run 2 focused finders (blocking: correctness+security; advisory: DRY+docs+tests+simplify) instead of
     one finder per lens, while keeping each category's own independent verifier."""
     block_at_priority: int = 1
+    """Confirmed findings at this priority or more urgent (0 = P0 ... 3 = P3) block the merge; 3 blocks on all."""
     advisory_budget: int | None = DEFAULT_ADVISORY_BUDGET
     """PRISM_ADVISORY_BUDGET: findings each advisory category may post over a PR's life (`off`: no lifetime cap).
     After the first round, advisory findings also need P0/P1 or a line the latest push changed (review/budget.py)."""
-    """Confirmed findings at this priority or more urgent (0 = P0 ... 3 = P3) block the merge; 3 blocks on all."""
     soft_deadline_minutes: float = DEFAULT_SOFT_S / 60
     """After this, every lens wraps up with what it has; a review cut short never approves."""
     hard_deadline_minutes: float = MAX_REVIEW_S / 60
