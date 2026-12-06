@@ -37,18 +37,23 @@ from autoreviewer.review.memory import PriorReview, ReviewMemory, conversation_i
 from autoreviewer.review.pipeline import (
     BLOCK_AT_PRIORITY,
     MAX_FINDINGS,
+    OUT_OF_SCOPE,
+    OUTSIDE_DELTA,
     CheckAgent,
     Continuation,
+    EarlierThread,
     Outcome,
     Publish,
     PullRequestText,
+    normal_title,
     place,
+    recall_prompt,
     review,
     review_advisory,
     review_blocking,
     review_lens,
 )
-from autoreviewer.review.posting import Publisher, post_review, published_event, settle_fixed
+from autoreviewer.review.posting import Publisher, post_review, published_event, read_earlier_threads, settle_fixed
 from autoreviewer.review.progress import Progress
 from autoreviewer.review.schemas import (
     ADVISORY_KINDS,
@@ -56,6 +61,7 @@ from autoreviewer.review.schemas import (
     AdvisoryReport,
     BlockingKind,
     BlockingReport,
+    Finding,
     LensKind,
     LensReport,
     SimplifyVerdict,
@@ -79,6 +85,13 @@ SUPERSEDED_CHECK_S = 60.0
 """How often a running review checks whether its PR moved on (a newer push, or closed)."""
 PROGRESS_INTERVAL_S = 30.0
 """How often a running review updates its check run, at most (GitHub rate-limits App writes)."""
+RECALLED_KINDS = ADVISORY_KINDS - LINT_KINDS
+"""Advisory kinds a model reports, so remembered across reviews: linter findings are recomputed every time."""
+MAX_REMEMBERED_REJECTED = 60
+"""Advisory candidates the verifier rejected, kept across continued reviews (newest first) so they aren't raised
+again on code that didn't change."""
+UNJUDGED = (OUT_OF_SCOPE, OUTSIDE_DELTA)
+"""Why a candidate is rejected without a verifier: no verdict on the advice, so never remembered as rejected."""
 
 AgentFactory = Callable[[Workspace], tuple[Agent[None, LensReport], CheckAgent[Verification]]]
 
@@ -135,6 +148,7 @@ async def _run_lens(
     publish: Publish | None,
     deadline: Deadline | None,
     sessions: RoleSessions | None = None,
+    recall: str = "",
 ) -> Outcome:
     """One extra lens over `pr`."""
     lens, verifier = spec.agents(workspace)
@@ -152,6 +166,7 @@ async def _run_lens(
         max_posted=spec.max_posted,
         sessions=sessions,
         deadline=deadline,
+        recall=recall,
     )
 
 
@@ -429,14 +444,17 @@ async def review_change(
     deadline: Deadline | None = None,
     attempt: str | None = None,
     settled: SettledCheck | None = None,
+    earlier: Callable[[], Awaitable[Sequence[EarlierThread]]] | None = None,
 ) -> Reviewed | CheckResult:
     """Review one PR head: check it out, find what changed, run lens and verifier.
 
     With `memory`, a head that adds commits on top of the last reviewed one continues that review's
     conversation; anything else (first review, force-push, moved merge-base, changed prompt or model)
-    starts fresh. Returns the findings (plus what to remember, which the caller saves only once it knows
-    the PR is still open), or a CheckResult when there is nothing to review or it is too large. Shared
-    by the bot's job (which then posts) and on-demand reviews (which print).
+    starts fresh. The advisory lenses keep no conversation: continuing, they're told what earlier reviews
+    posted (with how `earlier`, the bot's threads on GitHub, stand now), rejected, or couldn't verify.
+    Returns the findings (plus what to remember, which the caller saves only once it knows the PR is still
+    open), or a CheckResult when there is nothing to review or it is too large. Shared by the bot's job
+    (which then posts) and on-demand reviews (which print).
 
     With `settled`, a continued review asks it whether the PR is settled and this push small: if so, only the
     blocking review runs (no advisory finder, advisory lenses or simplifier).
@@ -509,6 +527,8 @@ async def review_change(
                 logger.info("%s at %s: advisory lenses skipped (%s)", conversation, head_sha[:7], skip_advisory)
                 progress.note(f"Advisory lenses skipped: {skip_advisory}.")
         persistence, run_id = memory.persistence(conversation) if memory else (None, "")
+        # A skipped advisory pass has nothing to recall: no GitHub reads for it.
+        recall = await _recall(None if skip_advisory else continuation, earlier, conversation)
         try:
             unchecked: set[str] = set()
             linted = await lint_findings(workspace.root, selection.reviewable, patches, unchecked=unchecked)
@@ -608,6 +628,10 @@ async def review_change(
                             capabilities=[deadline.watch("advisory")] if deadline else (),
                             sessions=sessions,
                             deadline=deadline,
+                            recall=recall(
+                                (*advisory_spec.kinds, *(("simplify",) if advisory_spec.simplify_checker else ())),
+                                adv_target,
+                            ),
                         ),
                         # Continuing, it read only the lines changed since, yet covers these files: a thread is
                         # settled only once its line changed (outdated), so the code now there is in that delta.
@@ -633,10 +657,12 @@ async def review_change(
                         publish=publish,
                         deadline=deadline,
                         sessions=sessions,
+                        recall=recall((spec.kind,), target) if spec.kind in RECALLED_KINDS else "",
                     )
                     paths = [change.path for change in target.reviewable]
                     extra.append(lenses_group.create_task(_survive(spec.kind, block_at, run, paths)))
             simplify_task = None
+            simplify_rejected: list[tuple[Finding, str]] = []
             if simplifier is not None and not skip_advisory:
                 simplify_task = lenses_group.create_task(
                     suggest(
@@ -649,6 +675,8 @@ async def review_change(
                         publish=publish,
                         capabilities=[deadline.watch("simplifier")] if deadline else (),
                         deadline=deadline,
+                        recall=recall(("simplify",), pr if scope is None else _only(pr, scope)),
+                        rejected=simplify_rejected,
                     )
                 )
         outcome = primary.result()
@@ -669,6 +697,7 @@ async def review_change(
         outcome.added_lines = sum(len(added_lines(patches.get(change.path, ""))) for change in pr.reviewable)
         for suggestion in suggestions:
             place(outcome, suggestion, patches.get(suggestion.path, ""))
+        outcome.rejected += simplify_rejected
     logger.info(
         "%s at %s: %s", conversation, head_sha[:7], "continued the last review" if continuation else "fresh review"
     )
@@ -698,9 +727,42 @@ async def review_change(
     # A review cut short isn't continued from: files it never read wouldn't count as "changed since".
     remember = None
     if memory is not None and not outcome.cut_short:
-        remember_kinds = frozenset({"correctness", "security"}) if blocking is not None else frozenset({"correctness"})
-        remember = _prior_review(run_id, head_sha, base, lens_version, outcome, kinds=remember_kinds)
+        primary_kinds = {"correctness", "security"} if blocking is not None else {"correctness"}
+        remember = _prior_review(
+            run_id,
+            head_sha,
+            base,
+            lens_version,
+            outcome,
+            kinds=frozenset(primary_kinds | RECALLED_KINDS),
+            carried=continuation.prior.dropped if continuation else (),
+        )
     return Reviewed(outcome, remember, sessions)
+
+
+type Recall = Callable[[Sequence[str], PullRequestText], str]
+"""(advisory kinds, what the lens reviews) -> what earlier reviews said about it (pipeline.recall_prompt)."""
+
+
+async def _recall(
+    continuation: Continuation | None,
+    earlier: Callable[[], Awaitable[Sequence[EarlierThread]]] | None,
+    conversation: str,
+) -> Recall:
+    """What to tell each advisory lens on a continued review; nothing on a fresh one. The threads are read once,
+    here: if GitHub can't be read, the lenses are told what the last review posted instead."""
+    if continuation is None:
+        return lambda kinds, target: ""
+    threads: Sequence[EarlierThread] | None = None
+    if earlier is not None:
+        try:
+            threads = await earlier()
+        except Exception:
+            logger.warning("%s: could not read the earlier threads; recalling the last review only", conversation)
+    prior = continuation.prior
+    return lambda kinds, target: recall_prompt(
+        prior, threads, kinds=kinds, paths={change.path for change in target.reviewable}
+    )
 
 
 async def _resumable(
@@ -734,26 +796,44 @@ def _prior_review(
     outcome: Outcome,
     *,
     kinds: frozenset[str] = frozenset({"correctness"}),
+    carried: Sequence[dict[str, object]] = (),
 ) -> PriorReview:
+    """What to remember of this review for the next. The advisory lenses keep no conversation, so the candidates
+    their verifiers rejected in earlier reviews are `carried` on (the newest MAX_REMEMBERED_REJECTED), unless
+    reported again this time: this review's verdict on them is the one that counts."""
+    dropped: list[dict[str, object]] = [
+        {"kind": f.kind, "path": f.path, "line": f.line, "title": f.title, "reason": reason}
+        for f, reason in outcome.rejected
+        # Out of scope is no verdict on the advice: its file or lines just weren't under review this time.
+        if f.kind in kinds and not (f.kind in ADVISORY_KINDS and reason in UNJUDGED)
+    ]
+    # Only what this review judged replaces an earlier verdict: an out-of-scope report keeps the carried one.
+    unjudged = {id(f) for f, reason in outcome.rejected if reason in UNJUDGED}
+    reported = {(f.kind, f.path, normal_title(f.title)) for f in outcome.reported if id(f) not in unjudged}
+    advisory = [row for row in dropped if row["kind"] in ADVISORY_KINDS]
+    advisory += [
+        row
+        for row in carried
+        if row.get("kind") in ADVISORY_KINDS & kinds
+        and (row.get("kind"), row.get("path"), normal_title(str(row.get("title")))) not in reported
+    ]
     return PriorReview(
         run_id=run_id,
         head_sha=head_sha,
         base_sha=base,
         version=version,
-        # Only what the primary finder said: linter findings are recomputed every review.
+        # Only what the finders said: linter findings are recomputed every review.
         findings=[
-            {"path": f.path, "line": f.line, "title": f"[P{f.priority}] {f.title}"}
+            {"kind": f.kind, "path": f.path, "line": f.line, "title": f"[P{f.priority}] {f.title}"}
             for f in outcome.posted
             if f.kind in kinds
         ],
-        dropped=[
-            {"path": f.path, "line": f.line, "title": f.title, "reason": reason}
-            for f, reason in outcome.rejected
-            if f.kind in kinds
-        ],
+        dropped=[row for row in dropped if row["kind"] not in ADVISORY_KINDS] + advisory[:MAX_REMEMBERED_REJECTED],
         # Never as "dropped": a verifier failure is no verdict, and the next review must look again.
         unverified=[
-            {"path": f.path, "line": f.line, "title": f.title} for f, _ in outcome.unverified if f.kind in kinds
+            {"kind": f.kind, "path": f.path, "line": f.line, "title": f.title}
+            for f, _ in outcome.unverified
+            if f.kind in kinds
         ],
     )
 
@@ -815,6 +895,9 @@ async def _review(
                     settled_check(deps.settled, deps.github, repo, pull.number, bot_login=deps.bot_login)
                     if deps.settled is not None
                     else None
+                ),
+                earlier=lambda: read_earlier_threads(
+                    deps.github, repo, pull.number, author=deps.bot_login, kinds=RECALLED_KINDS
                 ),
             ),
         )

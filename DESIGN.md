@@ -234,6 +234,16 @@ any suggestion that touches a line outside them, before a verifier sees it. With
 would reopen the rest of that file's diff to advice the last review already gave, and the thread count
 would grow on every push.
 
+The advisory lenses (DRY, docs, tests, simplify, or the focused advisory agent) keep no conversation, so a
+continued review tells them what earlier reviews said instead (#81). Their posted, rejected and unverified
+findings are kept in the PR's memory beside the blocking finder's, each with its kind; rejected ones carry
+over from review to review (the newest 60) until reported again. The prompt lists, for the files and kinds
+in scope, each earlier thread as GitHub shows it now: **fixed** (resolved after its code changed),
+**declined** (resolved or withdrawn with the code unchanged, or replied to by someone else without a
+change), or **open**, then what the verifier rejected or couldn't judge. The lenses don't raise again what
+was fixed, declined or rejected unless that code changed, and don't repeat what is still open. Without
+this, PR #65 drew 6, 11, 18 and 19 new threads in four rounds, every one resolved.
+
 Measured with `python -m evals.simplify` (real functions from this repo, deliberately bloated; every
 posted suggestion is applied and the full test suite run on the result). v1, 2026-11-17: **26 of 28
 planted lines cut (93%)**, 4 of 4 bloated cases simplified, **0 test failures**, 0 suggestions on the

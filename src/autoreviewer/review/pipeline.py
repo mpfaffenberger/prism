@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, cast
@@ -57,6 +57,8 @@ OUT_OF_TIME = "ran out of time"
 """Why a candidate is unverified when the deadline cut its verification off (Outcome.unchecked)."""
 OVER_CAP = "over finding limit"
 """Why a blocking candidate is unverified when its kind hit the per-kind verification cap (Outcome.over_cap)."""
+OUT_OF_SCOPE = "path is not among the changed files"
+"""Why a candidate is rejected unseen by any verifier: its file isn't one the lens was asked to review."""
 MAX_DESCRIPTION_CHARS = 4000
 MAX_LISTED_FILES = 300
 VERIFY_CONCURRENCY = 3
@@ -118,6 +120,24 @@ def normal_title(title: str) -> str:
     return " ".join(sanitize(title).split()).casefold()
 
 
+type ThreadState = Literal["fixed", "declined", "open"]
+
+
+@dataclass(frozen=True)
+class EarlierThread:
+    """One of the bot's advisory finding threads from an earlier review, as GitHub shows it now
+    (posting.earlier_threads): what a continued advisory review is told, so it doesn't raise it again."""
+
+    kind: str
+    path: str
+    line: int | None
+    """On the current head; None once the code under it changed (GitHub shows it as outdated)."""
+    title: str
+    state: ThreadState
+    """fixed: resolved after its code changed. declined: resolved with no code change, withdrawn, or replied to by
+    someone else with no code change. open: anything else, still on the PR."""
+
+
 @dataclass
 class Outcome:
     inline: list[Finding] = field(default_factory=list[Finding])
@@ -126,7 +146,8 @@ class Outcome:
     """Confirmed, but outside the diff hunks: goes in the review body."""
     rejected: list[tuple[Finding, str]] = field(default_factory=list[tuple[Finding, str]])
     """The verifier's verdict was "not a bug", or the finding was dropped without one: its path isn't in the PR, or
-    it is advice outside the lines changed since the last review (OUTSIDE_DELTA)."""
+    it is advice outside the lines changed since the last review (OUTSIDE_DELTA). A simplification's checker turning
+    it down counts too."""
     unverified: list[tuple[Finding, str]] = field(default_factory=list[tuple[Finding, str]])
     """The verifier never reached a verdict (e.g. the model server failed). Not posted, but not judged
     either: later reviews must check these again rather than treat them as rejected."""
@@ -302,8 +323,15 @@ def _ranges(numbers: Iterable[int]) -> str:
     return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in spans)
 
 
+def _blocking_only(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    """The remembered rows of kinds that can block. A row from before kinds were recorded is one: only the
+    blocking finder's findings were remembered then."""
+    return [row for row in rows if row.get("kind") not in ADVISORY_KINDS]
+
+
 def continuation_prompt(pr: PullRequestText, continuation: Continuation) -> str:
     prior = continuation.prior
+    findings, unverified, dropped = map(_blocking_only, (prior.findings, prior.unverified, prior.dropped))
     listed = continuation.changed_since[:MAX_LISTED_FILES]
     more = len(continuation.changed_since) - len(listed)
     lines = [
@@ -317,21 +345,92 @@ def continuation_prompt(pr: PullRequestText, continuation: Continuation) -> str:
     if more:
         lines.append(f"- ... and {more} more: use diff_since_last_review() to see them")
     lines.append("\n# Findings you posted last time (line numbers refer to the old head)\n")
-    lines.extend(f"- {f['path']}:{f['line']} {f['title']}" for f in prior.findings)
-    if not prior.findings:
+    lines.extend(f"- {f['path']}:{f['line']} {f['title']}" for f in findings)
+    if not findings:
         lines.append("- none")
-    if prior.unverified:
+    if unverified:
         lines.append("\n# Candidates that could not be verified last time (check them again)\n")
-        lines.extend(f"- {f['path']}:{f['line']} {f['title']}" for f in prior.unverified)
-    if prior.dropped:
+        lines.extend(f"- {f['path']}:{f['line']} {f['title']}" for f in unverified)
+    if dropped:
         lines.append("\n# Candidates the verifier rejected last time (don't re-report unless the code changed)\n")
-        lines.extend(f"- {f['path']}:{f['line']} {f['title']}: {f['reason']}" for f in prior.dropped)
+        lines.extend(f"- {f['path']}:{f['line']} {f['title']}: {f['reason']}" for f in dropped)
     lines.append(
         "\nRe-check each finding above against the new code (it may be fixed, moved, or still there), review "
         "what changed with diff_since_last_review(path), and return the complete list of findings for the PR "
         "as it is now, with line numbers in the new head."
     )
     return "\n".join(lines)
+
+
+MAX_RECALLED = 40
+"""Rows per section of `recall_prompt`: enough for a busy PR, without letting the prompt grow without bound."""
+
+
+def recall_prompt(
+    prior: PriorReview,
+    threads: Sequence[EarlierThread] | None,
+    *,
+    kinds: Collection[str],
+    paths: Collection[str],
+) -> str:
+    """What earlier reviews said about `paths` in the advisory `kinds`, for a continued review: the threads they
+    left, as GitHub shows them now, and what the verifier rejected or never judged. Advisory lenses keep no
+    conversation, so without this every push brings a fresh crop of advice. `threads` None (GitHub couldn't be
+    read) falls back to what the last review posted. Empty when there is nothing to say."""
+
+    def ours(row: Mapping[str, object]) -> bool:
+        return row.get("kind") in kinds and row.get("path") in paths
+
+    def one_line(text: object) -> str:
+        return " ".join(str(text).split())
+
+    def row(kind: object, path: object, line: object, title: object, reason: object = None) -> str:
+        where = f"{path}:{line}" if line is not None else f"{path} (outdated)"
+        return f"- [{kind}] {where} {one_line(title)}" + (f": {one_line(reason)}" if reason else "")
+
+    sections: list[str] = []
+
+    def section(heading: str, rows: list[str]) -> None:
+        if rows:
+            more = len(rows) - MAX_RECALLED
+            sections.append(
+                "\n".join([f"## {heading}", *rows[:MAX_RECALLED], *([f"- ... and {more} more"] if more > 0 else [])])
+            )
+
+    if threads is not None:
+        mine = [t for t in threads if ours({"kind": t.kind, "path": t.path})]
+        headings: dict[ThreadState, str] = {
+            "fixed": "Fixed: the code changed and the thread was resolved",
+            "declined": (
+                "Declined: resolved or withdrawn without a code change, or someone other than the bot replied "
+                "without changing the code"
+            ),
+            "open": "Still open on the pull request: already posted, so don't post it again",
+        }
+        for state, heading in headings.items():
+            section(heading, [row(t.kind, t.path, t.line, t.title) for t in mine if t.state == state])
+    else:
+        posted = [row(f["kind"], f["path"], f["line"], f["title"]) for f in prior.findings if ours(f)]
+        section("Posted by the last review (line numbers refer to its head)", posted)
+    dropped = [row(f["kind"], f["path"], f["line"], f["title"], f.get("reason")) for f in prior.dropped if ours(f)]
+    section("Rejected by the verifier (line numbers refer to the review that judged them)", dropped)
+    unverified = [row(f["kind"], f["path"], f["line"], f["title"]) for f in prior.unverified if ours(f)]
+    section("Not verified last time, because the verifier failed: check these again", unverified)
+    if not sections:
+        return ""
+    return "\n\n".join(
+        [
+            "# What earlier reviews of this pull request already said\n\n"
+            "Don't report again a finding listed below as fixed, declined, or rejected by the verifier, reworded or on "
+            "another line, unless the code it is about changed since. A finding still open is already on the pull "
+            "request: don't repeat it. Report only what is new.",
+            *sections,
+        ]
+    )
+
+
+def with_recall(prompt: str, recall: str) -> str:
+    return f"{prompt}\n\n{recall}" if recall else prompt
 
 
 def verifier_prompt(pr: PullRequestText, finding: Finding) -> str:
@@ -519,7 +618,7 @@ class Judge:
         if current is not None and finding.priority >= current.priority:
             return "Already reported for this line. Keep reviewing."
         if finding.path not in self._reviewable:  # hallucinated or out of scope, not worth a verifier call
-            self._record(self._outcome.rejected, key, (finding, "path is not among the changed files"))
+            self._record(self._outcome.rejected, key, (finding, OUT_OF_SCOPE))
             return f"{finding.path} is not among the changed files: not reported."
         if finding.kind in ADVISORY_KINDS and not in_delta(
             self._pr, finding.path, finding.start_line or finding.line, finding.line
@@ -675,11 +774,13 @@ async def review_lens(
     max_posted: int = MAX_FINDINGS,
     sessions: RoleSessions | None = None,
     deadline: Deadline | None = None,
+    recall: str = "",
 ) -> Outcome:
     """An extra lens (security, DRY) over the current `pr`, checked by its own verifier.
 
     With a `max_posted` cap, only its best findings are verified (and so posted): it doesn't report as it goes,
-    so the cut is made on its ranked final report rather than on whatever it found first."""
+    so the cut is made on its ranked final report rather than on whatever it found first. `recall`
+    (`recall_prompt`) tells a continued advisory lens what earlier reviews already said."""
     outcome = Outcome(block_at=block_at)
     judge = Judge(
         pr,
@@ -702,7 +803,11 @@ async def review_lens(
             kind,
             lens,
             lambda messages, resuming, recorders: lens.run(
-                None if resuming else finder_prompt(lens_prompt(pr), messages, delta=pr.since_last_review is not None),
+                None
+                if resuming
+                else finder_prompt(
+                    with_recall(lens_prompt(pr), recall), messages, delta=pr.since_last_review is not None
+                ),
                 message_history=messages,
                 workspace=current_workspace(messages),
                 instructions=combined,
@@ -903,10 +1008,12 @@ async def review_advisory(
     capabilities: Sequence[AbstractCapability[None]] = (),
     sessions: RoleSessions | None = None,
     deadline: Deadline | None = None,
+    recall: str = "",
 ) -> Outcome:
     """Focused advisory agent: finds enabled DRY/docs/tests and one-click simplifications in one repo pass,
-    then verifies each category with its own independent checker and cap."""
-    from autoreviewer.review.simplify import verify_suggestions
+    then verifies each category with its own independent checker and cap. `recall` (`recall_prompt`) tells a
+    continued review what earlier reviews already said."""
+    from autoreviewer.review.simplify import SimplifyRun, verify_suggestions
 
     outcome = Outcome(block_at=block_at)
     run = await before_cutoff(
@@ -916,7 +1023,11 @@ async def review_advisory(
             "advisory",
             finder,
             lambda messages, resuming, recorders: finder.run(
-                None if resuming else finder_prompt(lens_prompt(pr), messages, delta=pr.since_last_review is not None),
+                None
+                if resuming
+                else finder_prompt(
+                    with_recall(lens_prompt(pr), recall), messages, delta=pr.since_last_review is not None
+                ),
                 instructions=FOCUS,
                 message_history=messages,
                 workspace=current_workspace(messages),
@@ -967,11 +1078,11 @@ async def review_advisory(
             raise
         return sub
 
-    async def _run_simplify() -> list[Finding]:
+    async def _run_simplify() -> SimplifyRun:
         if simplify_checker is None or not report.suggestions:
-            return []
+            return SimplifyRun()
         try:
-            ran = await verify_suggestions(
+            return await verify_suggestions(
                 report.suggestions,
                 pr,
                 simplify_checker,
@@ -982,10 +1093,9 @@ async def review_advisory(
                 publish=publish,
                 deadline=deadline,
             )
-            return ran.posted
         except Exception:
             logger.warning("advisory simplifications failed; posting none", exc_info=True)
-            return []
+            return SimplifyRun()
 
     async with asyncio.TaskGroup() as group:
         kind_tasks = [group.create_task(_finish_kind(judge, sub, candidates)) for _, judge, sub, candidates in judges]
@@ -993,12 +1103,13 @@ async def review_advisory(
     for task in kind_tasks:
         outcome.absorb(task.result())
     simplify_run = simplify_task.result()
-    for suggestion in simplify_run:
+    for suggestion in simplify_run.posted:
         place(outcome, suggestion, pr.patches.get(suggestion.path, ""))
+    outcome.rejected += simplify_run.rejected  # remembered, so a continued review doesn't propose them again
     logger.info(
         "advisory: %d requests, %d finding(s), %d simplification(s)",
         run.usage.requests,
         sum(f.kind != "simplify" for f in outcome.posted),
-        len(simplify_run),
+        len(simplify_run.posted),
     )
     return outcome

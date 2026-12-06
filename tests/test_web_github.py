@@ -117,6 +117,7 @@ class FakeGitHub:
                  "body": "outdated"},
                 {"id": 13, "in_reply_to_id": 11, "user": {"login": "someone"}, "path": "f1.py", "line": 7,
                  "body": "reply"},
+                {"id": 14, "in_reply_to_id": 12, "user": None, "path": "f2.py", "line": None, "body": "ghost"},
             ])  # fmt: skip
         if method == "POST" and path == f"{base}/pulls/7/comments/11/replies":
             self.writes.append(("reply", path, json.loads(request.content)))
@@ -284,6 +285,7 @@ async def test_single_comments_and_review_listings(fake_and_app: tuple[FakeGitHu
         PostedComment("f1.py", 7, f"finding {MARKER}", 11, applies_at=HEAD),
         PostedComment("f2.py", None, "outdated", 12),
     ]
+    assert await app.replied_threads(REPO, 7, besides=BOT_LOGIN) == {11}
 
 
 async def test_a_thread_is_read_and_answered(fake_and_app: tuple[FakeGitHub, GitHubApp]) -> None:
