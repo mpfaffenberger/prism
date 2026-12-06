@@ -13,9 +13,8 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Protocol
 
-from autoreviewer.github import CheckRun, PostedComment, Repo, ReviewThread
+from autoreviewer.github import PullRequests, Repo
 from autoreviewer.review.diff import ChangedPath, select
 
 logger = logging.getLogger("autoreviewer.settled")
@@ -46,22 +45,12 @@ class SettledMode:
         return None
 
 
-class SettledReader(Protocol):
-    """What deciding whether a PR is settled reads from GitHub."""
-
-    async def posted_comments(self, repo: Repo, number: int, *, author: str) -> list[PostedComment]: ...
-
-    async def review_threads(self, repo: Repo, number: int) -> list[ReviewThread]: ...
-
-    async def check_runs(self, repo: Repo, sha: str) -> list[CheckRun]: ...
-
-
 SettledCheck = Callable[[str, Sequence[ChangedPath]], Awaitable[str | None]]
 """(last reviewed head, files changed since) -> why the advisory lenses are skipped on this push, or None to run
 them."""
 
 
-def settled_check(mode: SettledMode, github: SettledReader, repo: Repo, number: int, *, bot_login: str) -> SettledCheck:
+def settled_check(mode: SettledMode, github: PullRequests, repo: Repo, number: int, *, bot_login: str) -> SettledCheck:
     """Decide, for one PR, whether a push continuing its last review skips the advisory lenses."""
 
     async def check(previous_head: str, changed_since: Sequence[ChangedPath]) -> str | None:
@@ -85,7 +74,7 @@ def settled_check(mode: SettledMode, github: SettledReader, repo: Repo, number: 
 
 
 async def why_unsettled(
-    github: SettledReader, repo: Repo, number: int, *, previous_head: str, bot_login: str
+    github: PullRequests, repo: Repo, number: int, *, previous_head: str, bot_login: str
 ) -> str | None:
     """Why the PR isn't settled, or None when it is: every thread `bot_login` started is resolved or minimized as
     resolved, and every check run on `previous_head` (the last reviewed commit) completed green."""

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, cast
 
@@ -221,6 +221,23 @@ class Conversations(PullRequests, Protocol):
         ...
 
     async def dismiss_review(self, repo: Repo, number: int, review_id: int, *, message: str) -> None: ...
+
+
+PAGE_SIZE = 100
+"""Items per page of a REST list: GitHub's maximum."""
+
+
+async def _all_pages(fetch: Callable[[int], Awaitable[Sequence[Mapping[str, Any]]]]) -> list[Mapping[str, Any]]:
+    """Every item of a paged REST list, as raw JSON: `fetch(page)` returns page `page` (1-based) of PAGE_SIZE; a
+    shorter page is the last."""
+    found: list[Mapping[str, Any]] = []
+    page = 1
+    while True:
+        items = await fetch(page)
+        found += items
+        if len(items) < PAGE_SIZE:
+            return found
+        page += 1
 
 
 async def _get_pull(github: GitHub, repo: Repo, number: int) -> PullRequestState:
@@ -445,21 +462,17 @@ class GitHubApp:
 
     async def check_runs(self, repo: Repo, sha: str) -> list[CheckRun]:
         github = self._as_installation(repo.installation_id)
-        found: list[CheckRun] = []
-        page = 1
-        while True:
-            # Raw JSON, not githubkit's models: only a few fields matter.
+
+        async def fetch(page: int) -> Sequence[Mapping[str, Any]]:
             response = await github.rest.checks.async_list_for_ref(
-                repo.owner, repo.name, sha, filter_="latest", per_page=100, page=page
+                repo.owner, repo.name, sha, filter_="latest", per_page=PAGE_SIZE, page=page
             )
-            runs = response.json().get("check_runs") or []
-            found += [
-                CheckRun(str(run.get("name") or ""), str(run.get("status") or ""), run.get("conclusion"))
-                for run in runs
-            ]
-            if len(runs) < 100:
-                return found
-            page += 1
+            return response.json().get("check_runs") or []
+
+        return [
+            CheckRun(str(run.get("name") or ""), str(run.get("status") or ""), run.get("conclusion"))
+            for run in await _all_pages(fetch)
+        ]
 
     async def posted_comments(self, repo: Repo, number: int, *, author: str) -> list[PostedComment]:
         return [
@@ -479,44 +492,38 @@ class GitHubApp:
         """Every inline comment on the PR as GitHub sends it, oldest first, all pages. Raw JSON, not githubkit's
         models: callers read only a few fields."""
         github = self._as_installation(repo.installation_id)
-        found: list[Mapping[str, Any]] = []
-        page = 1
-        while True:
+
+        async def fetch(page: int) -> Sequence[Mapping[str, Any]]:
             response = await github.rest.pulls.async_list_review_comments(
-                repo.owner, repo.name, number, per_page=100, page=page
+                repo.owner, repo.name, number, per_page=PAGE_SIZE, page=page
             )
-            comments = response.json()
-            found += comments
-            if len(comments) < 100:
-                return found
-            page += 1
+            return response.json()
+
+        return await _all_pages(fetch)
 
     async def review_bodies(self, repo: Repo, number: int, *, commit_sha: str, author: str) -> list[str]:
         return [r.body for r in await self.posted_reviews(repo, number, author=author) if r.commit_sha == commit_sha]
 
     async def posted_reviews(self, repo: Repo, number: int, *, author: str) -> list[PostedReview]:
         github = self._as_installation(repo.installation_id)
-        found: list[PostedReview] = []
-        page = 1
-        while True:
+
+        async def fetch(page: int) -> Sequence[Mapping[str, Any]]:
             # Raw JSON, not githubkit's models: only a few fields matter and the full schema is large.
             response = await github.rest.pulls.async_list_reviews(
-                repo.owner, repo.name, number, per_page=100, page=page
+                repo.owner, repo.name, number, per_page=PAGE_SIZE, page=page
             )
-            reviews = response.json()
-            found += [
-                PostedReview(
-                    int(r.get("id") or 0),
-                    str(r.get("commit_id") or ""),
-                    cast(ReviewState, str(r.get("state") or "")),  # one GitHub adds later just never matches
-                    str(r.get("body") or ""),
-                )
-                for r in reviews
-                if (r.get("user") or {}).get("login") == author
-            ]
-            if len(reviews) < 100:
-                return found
-            page += 1
+            return response.json()
+
+        return [
+            PostedReview(
+                int(r.get("id") or 0),
+                str(r.get("commit_id") or ""),
+                cast(ReviewState, str(r.get("state") or "")),  # one GitHub adds later just never matches
+                str(r.get("body") or ""),
+            )
+            for r in await _all_pages(fetch)
+            if (r.get("user") or {}).get("login") == author
+        ]
 
     async def dismiss_review(self, repo: Repo, number: int, review_id: int, *, message: str) -> None:
         github = self._as_installation(repo.installation_id)
