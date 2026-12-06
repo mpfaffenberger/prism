@@ -324,6 +324,9 @@ class FakeGitHub:
         )  # fmt: skip
         return len(self.review_comments)
 
+    async def replied_threads(self, repo: Repo, number: int, *, besides: str) -> set[int]:
+        return {c["in_reply_to"] for c in self.review_comments if c.get("in_reply_to") and c["author"] != besides}
+
     async def review_threads(self, repo: Repo, number: int) -> list[ReviewThread]:
         """One thread per comment that starts one, named after it."""
         return [

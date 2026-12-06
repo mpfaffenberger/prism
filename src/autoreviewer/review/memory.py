@@ -51,9 +51,11 @@ class PriorReview:
     version: str
     """Fingerprint of the lens prompt, model, and output schema: history from another version isn't reused."""
     findings: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
-    """Confirmed findings it posted (path, line, title)."""
+    """Confirmed findings it posted (kind, path, line, title): the blocking finder's, and the advisory lenses'.
+    A row with no kind is from before advisory findings were remembered: the blocking finder's."""
     dropped: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
-    """Candidates the verifier judged not to be bugs (path, line, title, reason)."""
+    """Candidates the verifier judged not to be bugs (kind, path, line, title, reason). Advisory ones are carried
+    over from earlier reviews too (job._prior_review), since their lenses keep no conversation."""
     unverified: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
     """Candidates the verifier never judged (it failed): the next review checks them again."""
 

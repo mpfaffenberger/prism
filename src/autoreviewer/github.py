@@ -198,6 +198,10 @@ class PullRequests(PullRequestReader, Protocol):
         """A reply in the thread whose first comment is `root_id`."""
         ...
 
+    async def replied_threads(self, repo: Repo, number: int, *, besides: str) -> set[int]:
+        """The first comments of the threads someone other than `besides` replied in."""
+        ...
+
     async def review_threads(self, repo: Repo, number: int) -> list[ReviewThread]: ...
 
     async def set_settled(self, repo: Repo, thread: ReviewThread, *, settled: bool) -> None: ...
@@ -487,6 +491,14 @@ class GitHubApp:
             for c in await self._review_comments(repo, number)
             if (c.get("user") or {}).get("login") == author
         ]
+
+    async def replied_threads(self, repo: Repo, number: int, *, besides: str) -> set[int]:
+        return {
+            int(c["in_reply_to_id"])
+            for c in await self._review_comments(repo, number)
+            # A comment with no user (its author deleted or blocked) is nobody's reply.
+            if c.get("in_reply_to_id") and (login := (c.get("user") or {}).get("login")) and login != besides
+        }
 
     async def _review_comments(self, repo: Repo, number: int) -> list[Mapping[str, Any]]:
         """Every inline comment on the PR as GitHub sends it, oldest first, all pages. Raw JSON, not githubkit's

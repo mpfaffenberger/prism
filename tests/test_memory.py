@@ -102,7 +102,9 @@ async def test_a_new_commit_continues_the_last_review(repo: GitRepo, memory: Rev
     await review_at(github, repo.head, spy, memory, tmp_path)
     first = spy.runs[-1]
     assert "diff_since_last_review" not in first["tools"]
-    assert memory.last(CONVERSATION).findings == [{"path": "stats.py", "line": 5, "title": "[P1] Mean is off by one"}]  # type: ignore[union-attr]
+    assert memory.last(CONVERSATION).findings == [  # type: ignore[union-attr]
+        {"kind": "correctness", "path": "stats.py", "line": 5, "title": "[P1] Mean is off by one"}
+    ]
 
     new_head = add_commit(repo, {"stats.py": FIXED})
     spy.findings = []

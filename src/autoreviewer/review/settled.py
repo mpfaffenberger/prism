@@ -1,8 +1,9 @@
 """Settled mode: once a PR has nothing left to discuss, small pushes get only the blocking review.
 
-The advisory lenses (DRY, docs, tests, simplify) review fresh every time, with no memory of what they said, so each
-push finds new things to say and the thread count never converges (#65: rounds added 6, 11, 18 and 19 threads,
-mostly advisory, although every thread was resolved each time). A PR is settled when every thread the bot started
+The advisory lenses (DRY, docs, tests, simplify) keep no conversation, so each push used to find new things to say
+and the thread count never converged (#65: rounds added 6, 11, 18 and 19 threads, mostly advisory, although every
+thread was resolved each time). Continued reviews now limit them to the lines changed since and recall the earlier
+threads and rejections (job._recall); this is the coarser second line. A PR is settled when every thread the bot started
 is resolved (by a person, or minimized as resolved by the bot) and every check run on the last reviewed head
 finished green. A small push on top of a settled PR then runs the blocking finder (correctness + security) alone; a
 large one still gets everything. A failed GitHub read or a check that is still running counts as not settled, so
