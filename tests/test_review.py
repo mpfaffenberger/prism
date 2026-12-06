@@ -390,7 +390,8 @@ async def test_a_new_commit_is_judged_on_its_own(repo: GitRepo, tmp_path: Path) 
 
 
 async def test_no_approval_when_standing_findings_cannot_be_read(repo: GitRepo, tmp_path: Path) -> None:
-    github = FakeGitHub(repo, fail_posted_comments=2)  # the withdrawals read, then the standing-findings read
+    # The advisory budget's read, the withdrawals read, then the standing-findings read.
+    github = FakeGitHub(repo, fail_posted_comments=3)
     result = await review_and_post(job_deps(github, tmp_path), pull(repo), check_id=1)
     assert (result.title, result.conclusion) == ("Review failed", "neutral") and github.reviews == []
 

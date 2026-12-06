@@ -27,6 +27,9 @@ from autoreviewer.servers import (
 )
 
 DEFAULT_PRIVATE_KEY_PATH = "/run/prism/github-app.pem"
+DEFAULT_ADVISORY_BUDGET = 10
+"""Findings each advisory category (DRY, docs, tests, simplify, lint) may post over a PR's life (review/budget.py).
+Five a round used to come back with every push: PR #65 got 6, then 11, 18 and 19 new threads, 41 of its 54 advisory."""
 
 
 @dataclass(frozen=True)
@@ -67,6 +70,10 @@ class Settings:
     """A push changing more reviewable files than this since the last review still gets the advisory lenses."""
     block_at_priority: int = 1
     """Confirmed findings at this priority or more urgent (0 = P0 ... 3 = P3) block the merge; 3 blocks on all."""
+    advisory_budget: int | None = DEFAULT_ADVISORY_BUDGET
+    """PRISM_ADVISORY_BUDGET: findings each advisory category may post over a PR's life (`off`: no lifetime cap).
+    After the first round, advisory findings also need P0/P1, a linter's (`lint`), or a line changed since the last
+    review (review/budget.py)."""
     soft_deadline_minutes: float = DEFAULT_SOFT_S / 60
     """After this, every lens wraps up with what it has; a review cut short never approves."""
     hard_deadline_minutes: float = MAX_REVIEW_S / 60
@@ -131,6 +138,7 @@ class Settings:
             soft_deadline_minutes=(deadlines := deadlines_from(env))[0],
             hard_deadline_minutes=deadlines[1],
             block_at_priority=int(env.get("PRISM_BLOCK_AT_PRIORITY", "1")),
+            advisory_budget=advisory_budget_from(env),
             simplify=parse_bool(env, "PRISM_SIMPLIFY", default=True),
             focused_agents=parse_bool(env, "PRISM_FOCUSED_AGENTS", default=True),
             settled=parse_bool(env, "PRISM_SETTLED", default=True),
@@ -202,6 +210,14 @@ def parse_count(env: Mapping[str, str], name: str, *, default: int) -> int:
     if not value.isdigit():
         raise ValueError(f"{name}={env[name]!r}: expected a whole number >= 0")
     return int(value)
+
+
+def advisory_budget_from(env: Mapping[str, str]) -> int | None:
+    """PRISM_ADVISORY_BUDGET: a whole number of findings (0 posts no advisory finding at all), or `off` for no
+    lifetime cap. Blank is the default. Anything else stops startup."""
+    if env.get("PRISM_ADVISORY_BUDGET", "").strip().lower() in ("off", "none"):
+        return None
+    return parse_count(env, "PRISM_ADVISORY_BUDGET", default=DEFAULT_ADVISORY_BUDGET)
 
 
 def model_lanes_from(env: Mapping[str, str]) -> dict[str, int]:

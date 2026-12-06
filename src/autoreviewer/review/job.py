@@ -30,6 +30,7 @@ from autoreviewer.github import (
     ReviewEvent,
     adds_to,
 )
+from autoreviewer.review.budget import AdvisoryGate, load_gate
 from autoreviewer.review.checkpoints import TurnCheckpoints
 from autoreviewer.review.deadline import DEFAULT_SOFT_S, MAX_REVIEW_S, Deadline, checking_cutoff
 from autoreviewer.review.diff import MAX_CHANGED_LINES, added_lines, reanchor, select
@@ -88,6 +89,7 @@ from autoreviewer.review.workspace import (
     read_changes_since_previous,
     read_lines_since_previous,
 )
+from autoreviewer.web.config import DEFAULT_ADVISORY_BUDGET
 from autoreviewer.web.routing import PullRequestUpdated, ThreadReply
 
 logger = logging.getLogger("autoreviewer.job")
@@ -245,6 +247,8 @@ class ReviewDeps:
     """After this, every lens wraps up with what it has (see deadline.py)."""
     hard_deadline_s: float = MAX_REVIEW_S
     """After this, the review is cancelled: no verdict (findings already posted stay)."""
+    advisory_budget: int | None = DEFAULT_ADVISORY_BUDGET
+    """Findings each advisory category may post over a PR's life (see budget.py); None for no lifetime cap."""
     settled: SettledMode | None = None
     """Skip the advisory lenses on a small push to a settled PR (see settled.py); None always runs them."""
 
@@ -454,6 +458,7 @@ async def review_change(
     publish: Publish | None = None,
     deadline: Deadline | None = None,
     attempt: str | None = None,
+    advisory_gate: AdvisoryGate | None = None,
     settled: SettledCheck | None = None,
     earlier: Callable[[], Awaitable[Sequence[EarlierThread]]] | None = None,
 ) -> Reviewed | CheckResult:
@@ -541,6 +546,10 @@ async def review_change(
                 workspace = replace(workspace, previous=None)
         if memory is not None:
             memory.log_start(_start_entry(conversation, head_sha, base, attempt, prior, reasons, continuation, carried))
+        if advisory_gate is not None:
+            # After the first round, advice needs P0/P1 or a line changed since the last review (#79). Without a
+            # continued review, what changed since can't be told (None): only P0/P1 and linter findings pass.
+            advisory_gate.fresh = delta
         progress = progress or Progress()
         skip_advisory = None
         # Only asked when there's something to skip: otherwise it costs GitHub reads and claims a skip that wasn't.
@@ -761,6 +770,10 @@ async def review_change(
         for kind in advisory_spec.kinds:
             caps[kind] = advisory_spec.max_posted
     outcome.uncover(kind for kind, cap in caps.items() if sum(f.kind == kind for f in outcome.reported) >= cap)
+    if advisory_gate is not None:
+        # The PR's advisory budget (#79): advice the publisher refused stays out of the verdict, and out of what
+        # this review remembers as posted (a later review is told not to repeat what it posted).
+        advisory_gate.hold_back(outcome)
     # A review cut short isn't continued from: files it never read wouldn't count as "changed since".
     remember = None
     if memory is not None and not outcome.cut_short:
@@ -965,6 +978,9 @@ async def _review(
     elif deps.blocking is None and deps.select_correctness is not None:
         agents, version = deps.select_correctness()
     conversation = conversation_id(repo, pull.number)
+    gate = await load_gate(
+        deps.github, repo, pull.number, head_sha=pull.head_sha, author=deps.bot_login, budget=deps.advisory_budget
+    )
     publisher = Publisher(
         deps.github,
         repo,
@@ -973,7 +989,9 @@ async def _review(
         author=deps.bot_login,
         block_at=deps.block_at,
         deadline=deadline,
+        admit=gate.admit,
     )
+    gate.posted = publisher.posted  # live: hold_back keeps what was posted
     try:
         result = await _unless_superseded(
             deps,
@@ -1000,6 +1018,7 @@ async def _review(
                 publish=publisher,
                 deadline=deadline,
                 attempt=attempt,
+                advisory_gate=gate,
                 settled=(
                     settled_check(deps.settled, deps.github, repo, pull.number, bot_login=deps.bot_login)
                     if deps.settled is not None
@@ -1113,6 +1132,8 @@ def _summary(outcome: Outcome) -> CheckResult:
         notes += f" {len(advisory)} advisory (non-blocking) finding(s) posted."
     if simplify:
         notes += f" {len(simplify)} optional simplification(s) suggested."
+    if held := outcome.held_back:
+        notes += f" {len(held)} advisory finding(s) held back by the PR's advisory budget."
     if outcome.advisory_skipped:
         notes += " Advisory lenses skipped: the PR is settled and this push is small."
     if outcome.rejected:

@@ -169,6 +169,21 @@ the lens's best 5 by its own ranking (counting only findings past the free filte
 the lines changed since the last one (see "Continued reviews" below).
 `PRISM_DRY=false` turns it off.
 
+**The PR's advisory budget** (`review/budget.py`, #79). A cap per review let every push add that many advisory
+findings again: PR #65's rounds added 6, then 11, 18 and 19 new threads, 41 of its 54 advisory, though every thread
+was resolved. On top of the per-review caps, each advisory category (DRY, docs, tests, simplify, lint) posts at most
+`PRISM_ADVISORY_BUDGET` (10) findings over the PR's life, counted from the bot's finding comments on the PR (their
+marker records the kind); `off` removes the lifetime cap. A finding off the diff's hunks is listed in the review
+body instead, with no comment a later review could count: those are capped per review only. After the first round
+(the bot has reviewed another commit of the PR, or GitHub can't be read to tell), an advisory finding is posted only
+if it is P0/P1, a linter's unused import (`lint`, proven by ruff and often on a line no push touched), or on a line
+changed since the last review (the continued review's delta); with no review to continue, only P0/P1 and `lint`
+pass.
+On a continued review the advisory lenses already drop advice off those lines before verifying it (`in_delta`).
+The gate applies where findings are posted, early comments and the verdict alike; a held-back finding still counts
+as reported (so it never makes an old thread look fixed), and the check summary says how many were held back.
+Blocking kinds are never held back.
+
 **Docs and tests lenses** (Nov 18, off until their evals are in: `PRISM_DOCS`, `PRISM_TESTS`). Both
 are advisory like DRY: never block, at most `MAX_ADVISORY_POSTED` (5) each, only lines changed since the last
 review when continuing. Both are found by DeepSeek and checked by Qwen, the other model. Kimi K3.1 Pro checked
@@ -326,7 +341,8 @@ Unused imports (`F401`) are the other exception to "lines the PR adds": deleting
 leaves the import line untouched. So an unused import anywhere in a changed file is reported when the
 same message isn't already raised at the merge-base, where ruff is run on `git show base:path`. New,
 copied and renamed files have no base, so every unused import in them counts. These are P3 `lint`
-findings and never block (`ADVISORY_KINDS`): failing the build is CI's job. The lens prompts tell
+findings and never block (`ADVISORY_KINDS`): failing the build is CI's job. They count against the PR's advisory
+budget like other advice, but pass its later-round line rule. The lens prompts tell
 correctness and DRY to leave them alone; correctness once posted one as a blocking P1.
 A type *checker* (`ty`) would need the PR's dependencies installed, which means running the PR's
 build code, so it waits for the sandbox.

@@ -11,7 +11,7 @@ import asyncio
 import hashlib
 import logging
 import re
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import replace
 from typing import cast
 
@@ -129,6 +129,14 @@ def withdrawals(comments: Iterable[PostedComment]) -> tuple[Withdrawal, ...]:
     return tuple(found)
 
 
+def finding_comments(comments: Iterable[PostedComment]) -> Iterator[tuple[PostedComment, re.Match[str]]]:
+    """The bot's finding comments (the first comment of a thread, ending with a finding marker), each with its
+    marker, wherever GitHub shows them (outdated too)."""
+    for comment in comments:
+        if comment.in_reply_to is None and (match := finding_marker(comment.body)):
+            yield comment, match
+
+
 def earlier_threads(
     comments: Iterable[PostedComment],
     threads: Iterable[ReviewThread],
@@ -176,10 +184,8 @@ def blocking_findings(comments: Iterable[PostedComment], block_at: int) -> list[
     marker. Withdrawn ones included: the caller decides what clears one."""
     return [
         (comment, match)
-        for comment in comments
-        if comment.in_reply_to is None
-        and (match := finding_marker(comment.body))
-        and blocks_at(match[3], int(match[2]), block_at)
+        for comment, match in finding_comments(comments)
+        if blocks_at(match[3], int(match[2]), block_at)
     ]
 
 
@@ -237,10 +243,14 @@ class Publisher:
         author: str,
         block_at: int,
         deadline: Deadline | None = None,
+        admit: Callable[[Finding], bool] | None = None,
     ):
         self._github, self._repo, self._number = github, repo, number
         self._head_sha, self._author, self._block_at = head_sha, author, block_at
         self._deadline = deadline
+        self._admit = admit
+        """Whether a new comment may be posted for a finding (budget.AdvisoryGate.admit): one it refuses isn't posted,
+        and the verdict holds it back too. Asked only once no existing comment covers the finding."""
         self.posted: dict[str, int] = {}
         """Fingerprint -> the most urgent priority posted for it (this review, or found on the PR)."""
         self._findings: list[Finding] = []
@@ -279,6 +289,8 @@ class Publisher:
                 if any(same_defect(f, finding) and f.priority <= finding.priority for f in self._findings):
                     self.posted[key] = finding.priority
                     return
+                if self._admit is not None and not self._admit(finding):
+                    return  # over the PR's advisory budget (budget.py): job.py holds it back from the verdict too
                 if self._deadline is not None and self._deadline.past_cutoff:
                     # Queued behind another post when checking stopped waiting. Each write started now would
                     # come out of the time kept for the verdict, which carries this finding instead.
