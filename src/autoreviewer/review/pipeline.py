@@ -75,10 +75,15 @@ class PullRequestText:
     head (what diff_since_last_review shows). Their findings must land on one (`in_delta`). None: the whole PR."""
 
 
+def touches(lines: Mapping[str, frozenset[int]], path: str, first: int, last: int) -> bool:
+    """Whether any of lines `first`..`last` of `path` is among `lines` (new-file lines by path)."""
+    return not lines.get(path, frozenset[int]()).isdisjoint(range(first, last + 1))
+
+
 def in_delta(pr: PullRequestText, path: str, first: int, last: int) -> bool:
     """Whether a finding on lines `first`..`last` of `path` is in scope: always, unless `pr` is limited to what
     changed since the last review, and then only if one of those lines changed since."""
-    return pr.since_last_review is None or any(first <= line <= last for line in pr.since_last_review.get(path, ()))
+    return pr.since_last_review is None or touches(pr.since_last_review, path, first, last)
 
 
 OUTSIDE_DELTA = "outside the lines changed since the last review"

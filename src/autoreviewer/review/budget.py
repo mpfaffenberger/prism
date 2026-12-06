@@ -4,7 +4,8 @@ Each review caps how many findings of an advisory category it posts, but a cap p
 many again. On top of it, over a PR's whole life:
 
 - each advisory category posts at most `budget` findings, counted from the bot's own finding comments on the PR
-  (their marker records the kind). `budget` is PRISM_ADVISORY_BUDGET (web/config.py, 10 by default);
+  (their marker records the kind). `budget` is PRISM_ADVISORY_BUDGET (web/config.py, 10 by default). A finding off
+  the diff's hunks is listed in the review body, with no comment to count later: those are capped per review only;
 - after the first round (the bot has reviewed another commit of the PR), an advisory finding is posted only if it is
   P0/P1, a linter's (`lint`), or on a line changed since the last review. If that can't be told (no continued
   review), only the first two pass. On a continued review, the advisory lenses already drop findings off those lines
@@ -22,7 +23,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 from autoreviewer.github import PostedComment, PullRequests, Repo
-from autoreviewer.review.pipeline import Outcome
+from autoreviewer.review.pipeline import Outcome, touches
 from autoreviewer.review.posting import covered, finding_comments, fingerprint
 from autoreviewer.review.schemas import ADVISORY_KINDS, Finding
 
@@ -81,20 +82,19 @@ class AdvisoryGate:
         return None
 
     def _on_fresh_line(self, finding: Finding) -> bool:
-        if self.fresh is None:
-            return False
-        lines = self.fresh.get(finding.path, frozenset[int]())
         # A suggestion spans start_line..line: any changed line in it counts.
-        return not lines.isdisjoint(range(finding.start_line or finding.line, finding.line + 1))
+        return self.fresh is not None and touches(
+            self.fresh, finding.path, finding.start_line or finding.line, finding.line
+        )
 
     def hold_back(self, outcome: Outcome, *, posted: Mapping[str, int], head_sha: str) -> None:
         """Before the verdict: move the advisory findings this gate refuses from `outcome`'s inline and general lists
         to `held_back`. One already on the PR (`posted` fingerprints, as Publisher.posted records them) stays: its
         comment exists. The publisher spent its share of the budget in the order findings were confirmed; the rest
-        (the publisher never asked about them) are admitted here, most urgent first."""
+        (the publisher never asked about them) are admitted here, most urgent first, inline and general alike."""
+        order = sorted([*outcome.inline, *outcome.general], key=lambda f: (f.priority, -f.confidence))
+        keep = {id(f) for f in order if covered(posted, fingerprint(head_sha, f), f) or self.admit(f)}
         for findings in (outcome.inline, outcome.general):
-            order = sorted(findings, key=lambda f: (f.priority, -f.confidence))
-            keep = {id(f) for f in order if covered(posted, fingerprint(head_sha, f), f) or self.admit(f)}
             outcome.held_back += [f for f in findings if id(f) not in keep]
             findings[:] = [f for f in findings if id(f) in keep]
 

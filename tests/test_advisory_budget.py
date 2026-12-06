@@ -122,6 +122,14 @@ def test_hold_back_admits_the_most_urgent_first() -> None:
     assert outcome.inline == [high] and outcome.held_back == [low]
 
 
+def test_hold_back_admits_by_urgency_across_inline_and_general() -> None:
+    gate = AdvisoryGate(1)
+    inline, general = advice(1, priority=3), advice(50, priority=1)
+    outcome = Outcome(inline=[inline], general=[general])
+    gate.hold_back(outcome, posted={}, head_sha="h")
+    assert outcome.general == [general] and outcome.inline == [] and outcome.held_back == [inline]
+
+
 def test_hold_back_admits_the_more_confident_of_equally_urgent_findings() -> None:
     gate = AdvisoryGate(1)
     confident, shakier = advice(1), advice(2).model_copy(update={"confidence": 4})
@@ -293,3 +301,18 @@ async def test_the_budget_never_holds_back_blocking_findings(repo: GitRepo, tmp_
     deps = replace(job_deps(github, tmp_path, [found]), advisory_budget=0)
     await review_and_post(deps, PullRequestUpdated(1, "o", "r", 7, repo.head))
     assert any("Mean is off" in c["comment"].body for c in github.review_comments)
+
+
+async def test_a_later_round_still_posts_an_unused_import_no_push_touched(repo: GitRepo, tmp_path: Path) -> None:
+    """Deleting an import's last use leaves its line untouched: ruff's finding still passes the later-round rule."""
+    base = add_commit(repo, {"util.py": "import os\n\nSEP = os.sep\n"})
+    first = add_commit(repo, {"other.py": "A = 1\n"})
+    github = FakeGitHub(replace(repo, base=base, head=first))
+    await review_and_post(job_deps(github, tmp_path, []), PullRequestUpdated(1, "o", "r", 7, first))
+    assert github.review_comments == []
+    second = add_commit(repo, {"util.py": "import os\n\nSEP = '/'\n"})
+    github.repo = replace(repo, base=base, head=second)
+    deps = replace(job_deps(github, tmp_path, []), source=LocalSource(github.repo))
+    await review_and_post(deps, PullRequestUpdated(1, "o", "r", 7, second))
+    [comment] = [c["comment"] for c in github.review_comments if c["commit_sha"] == second]
+    assert (comment.path, comment.line) == ("util.py", 1) and "(lint" in comment.body
