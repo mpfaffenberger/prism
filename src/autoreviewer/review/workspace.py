@@ -89,10 +89,12 @@ async def run_git(
     input: str | None = None,
     stall: float | None = None,
     timeout: float | None = None,
+    whole: bool = False,
 ) -> str:
-    """Run git on `root` and return its stdout (at most MAX_GIT_OUTPUT). It's stopped after `timeout` seconds
-    (GIT_TIMEOUT_S by default) and, with `stall`, after that long without any output: a fetch run with
-    `--progress` keeps reporting while it moves, however slowly."""
+    """Run git on `root` and return its stdout: its first MAX_GIT_OUTPUT bytes, or with `whole` all of it (for a
+    list that must be complete). It's stopped after `timeout` seconds (GIT_TIMEOUT_S by default) and, with
+    `stall`, after that long without any output: a fetch run with `--progress` keeps reporting while it moves,
+    however slowly."""
     command = ["git", *(part for setting in _SAFE_CONFIG for part in ("-c", setting)), *args]
     limit = GIT_TIMEOUT_S if timeout is None else timeout
     spawn = asyncio.create_task(
@@ -111,7 +113,7 @@ async def run_git(
         # Cancellation during spawn must not lose the handle to the group we just created.
         process = await asyncio.shield(spawn)
         progress = _Progress()
-        exchange = asyncio.create_task(_exchange(process, input, progress))
+        exchange = asyncio.create_task(_exchange(process, input, progress, None if whole else MAX_GIT_OUTPUT))
         expired = await _watch(exchange, progress, limit=limit, stall=stall)
     except asyncio.CancelledError:
         await _stop(await spawn, exchange)
@@ -130,8 +132,11 @@ class _Progress:
         self.last = asyncio.get_running_loop().time()
 
 
-async def _exchange(process: asyncio.subprocess.Process, input: str | None, progress: _Progress) -> tuple[bytes, bytes]:
-    """Feed stdin, drain stdout (its head) and stderr (its tail), noting when output last arrived."""
+async def _exchange(
+    process: asyncio.subprocess.Process, input: str | None, progress: _Progress, cap: int | None
+) -> tuple[bytes, bytes]:
+    """Feed stdin, drain stdout (its first `cap` bytes, or all) and stderr (its tail, where git's error is),
+    noting when output last arrived."""
 
     async def feed() -> None:
         assert process.stdin is not None
@@ -140,19 +145,19 @@ async def _exchange(process: asyncio.subprocess.Process, input: str | None, prog
             await process.stdin.drain()
             process.stdin.close()
 
-    async def drain(stream: asyncio.StreamReader | None, keep_tail: bool) -> bytes:
+    async def drain(stream: asyncio.StreamReader | None, *, head: int | None = None, tail: int | None = None) -> bytes:
         kept = bytearray()
         while stream is not None and (chunk := await stream.read(65536)):
             progress.last = asyncio.get_running_loop().time()
             kept += chunk
-            if keep_tail:
-                del kept[:-_STDERR_TAIL]
-            else:
-                del kept[MAX_GIT_OUTPUT:]
+            if tail is not None:
+                del kept[:-tail]
+            if head is not None:
+                del kept[head:]
         return bytes(kept)
 
     feeding = asyncio.create_task(feed()) if input is not None else None
-    stdout, stderr = await asyncio.gather(drain(process.stdout, False), drain(process.stderr, True))
+    stdout, stderr = await asyncio.gather(drain(process.stdout, head=cap), drain(process.stderr, tail=_STDERR_TAIL))
     if feeding is not None:
         await feeding
     await process.wait()
@@ -237,7 +242,7 @@ async def _fetch(
     await run_git(dest, "init", "-q", ".")
     network = {"env": auth, "stall": GIT_STALL_S, "timeout": GIT_FETCH_TIMEOUT_S}
     commits = list(dict.fromkeys(c for c in (head, base) if c))  # unique, order kept
-    await run_git(dest, *_FETCH, "--depth=1", url, *commits, **network)
+    await run_git(dest, *FETCH_ARGS, "--depth=1", url, *commits, **network)
     await run_git(dest, "checkout", "-q", "--detach", head)
     await run_git(dest, "branch", "-q", "-f", BASE, base)
     await run_git(dest, "branch", "-q", "-f", HEAD, head)
@@ -245,7 +250,7 @@ async def _fetch(
         # Best effort: after a force-push the last reviewed head may be gone, so this fetch can fail. Losing it
         # costs only the re-anchoring: carried findings keep the old head's line numbers (job._carry).
         try:
-            await run_git(dest, *_FETCH, "--depth=1", url, previous, **network)
+            await run_git(dest, *FETCH_ARGS, "--depth=1", url, previous, **network)
         except GitError:
             previous = None
     if previous:
@@ -253,8 +258,9 @@ async def _fetch(
     return Workspace(root=dest, base=base, head=head, previous=previous)
 
 
-_FETCH = ("fetch", "--progress", "--no-tags")
-"""`--progress`, not `-q`: progress output is what tells a slow fetch from a stuck one (run_git's `stall`)."""
+FETCH_ARGS = ("fetch", "--progress", "--no-tags")
+"""Every fetch's: `--progress`, not `-q`, since progress is what tells a slow fetch from a stuck one (run_git's
+`stall`)."""
 
 
 DIFF_ARGS = ("--no-color", "--no-ext-diff", "--no-textconv", "-M")

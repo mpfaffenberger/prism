@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from autoreviewer.review.workspace import GIT_FETCH_TIMEOUT_S, GIT_STALL_S, GitError, run_git
+from autoreviewer.review.workspace import FETCH_ARGS, GIT_FETCH_TIMEOUT_S, GIT_STALL_S, GitError, run_git
 
 logger = logging.getLogger("autoreviewer.gitcache")
 
@@ -140,43 +140,48 @@ class GitCache:
         found = {line.split()[0] for line in listing.splitlines() if line.split()[1:2] == ["commit"]}
         return [c for c in unique if c in found]
 
-    async def _fetch_commits(
-        self, directory: Path, auth: Mapping[str, str], commits: Sequence[str], *, remote: str = "origin"
-    ) -> None:
+    async def _fetch_commits(self, directory: Path, auth: Mapping[str, str], commits: Sequence[str]) -> None:
         present = set(await self._present(directory, commits))
         missing = [c for c in dict.fromkeys(commits) if c not in present]
         if missing:
             await run_git(
                 directory,
-                *_FETCH,
+                *FETCH_ARGS,
+                "--no-write-fetch-head",
                 "--depth=1",
                 "--filter=blob:none",
-                remote,
+                "origin",
                 *missing,
                 env=auth,
                 stall=self.stall_s,
                 timeout=self.fetch_timeout_s,
             )
 
-    async def _fetch_blobs(
-        self, directory: Path, auth: Mapping[str, str], commits: Sequence[str], *, remote: str = "origin"
-    ) -> None:
+    async def _fetch_blobs(self, directory: Path, auth: Mapping[str, str], commits: Sequence[str]) -> None:
         """Every blob of `commits`' trees the cache lacks, in one request (what a partial clone's checkout does)."""
         if not commits:
             return
         listing = await run_git(
-            directory, "rev-list", "--objects", "--no-object-names", "--no-walk", "--missing=print", *commits
+            directory,
+            "rev-list",
+            "--objects",
+            "--no-object-names",
+            "--no-walk",
+            "--missing=print",
+            *commits,
+            whole=True,  # a cut list would leave the cache short of blobs, and every later fill just as short
         )
         missing = [line[1:] for line in listing.splitlines() if line.startswith("?")]
         # In batches, each its own pack: a fill that's stopped part way keeps what it got.
         for start in range(0, len(missing), BLOB_BATCH):
             await run_git(
                 directory,
-                *_FETCH,
+                *FETCH_ARGS,
+                "--no-write-fetch-head",
                 "--recurse-submodules=no",
                 "--filter=blob:none",
                 "--stdin",
-                remote,
+                "origin",
                 input="".join(f"{oid}\n" for oid in missing[start : start + BLOB_BATCH]),
                 env=auth,
                 stall=self.stall_s,
@@ -238,10 +243,6 @@ class GitCache:
         directory.rename(stale)
         fresh.rename(directory)
         await asyncio.to_thread(shutil.rmtree, stale, True)
-
-
-_FETCH = ("fetch", "--progress", "--no-tags", "--no-write-fetch-head")
-"""`--progress`, not `-q`: progress is what tells a slow fetch from a stuck one (run_git's `stall`)."""
 
 
 def _day(ref: str) -> str:
