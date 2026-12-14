@@ -8,6 +8,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from autoreviewer.model_config import PrismConfig
 from autoreviewer.review.deadline import DEFAULT_SOFT_S, MAX_REVIEW_S
@@ -25,6 +26,9 @@ from autoreviewer.servers import (
     REASONING_EFFORTS,
     ReasoningEffort,
 )
+
+if TYPE_CHECKING:
+    from autoreviewer.review.gitcache import GitCache
 
 DEFAULT_PRIVATE_KEY_PATH = "/run/prism/github-app.pem"
 DEFAULT_ADVISORY_BUDGET = 10
@@ -97,6 +101,15 @@ class Settings:
     """DBOS system database: queued and in-flight reviews survive restarts here."""
     steps_dir: Path = Path("/var/lib/prism/steps")
     """Per-PR lens conversations, so a new commit continues the last review (see review/memory.py)."""
+    git_cache_dir: Path = Path("/var/lib/prism/git-cache")
+    """One object cache per reviewed repository that checkouts are fetched from (see review/gitcache.py). On the
+    mounted data dir, so it survives restarts."""
+    git_stall_timeout_s: int = 120
+    """A fetch from GitHub that makes no progress for this long fails (PRISM_GIT_STALL_TIMEOUT_S)."""
+    git_fetch_timeout_s: int = 3600
+    """A fetch from GitHub fails after this long even while it makes progress (PRISM_GIT_FETCH_TIMEOUT_S)."""
+    git_cache_max_mb: int = 4096
+    """A repository's cache still bigger than this after its daily gc is dropped (PRISM_GIT_CACHE_MAX_MB)."""
 
     prism: PrismConfig | None = None
     overflow_repos: frozenset[str] = frozenset()
@@ -106,6 +119,16 @@ class Settings:
     """The model spec whose finders take those reviews: prism.json's `overflow` under PRISM_CONFIG, else the
     deployment profile's `overflow_model`. Never the profile's under PRISM_CONFIG, so a portable deployment
     cannot send code to a provider its own config didn't name."""
+
+    def git_cache(self) -> GitCache:
+        from autoreviewer.review.gitcache import GitCache
+
+        return GitCache(
+            self.git_cache_dir,
+            stall_s=self.git_stall_timeout_s,
+            fetch_timeout_s=self.git_fetch_timeout_s,
+            max_bytes=self.git_cache_max_mb * 1024 * 1024,
+        )
 
     @property
     def bot_login(self) -> str:
@@ -161,6 +184,10 @@ class Settings:
             work_dir=Path(env.get("PRISM_WORK_DIR", str(cls.work_dir))),
             database=Path(env.get("PRISM_DATABASE", str(cls.database))),
             steps_dir=Path(env.get("PRISM_STEPS_DIR", str(cls.steps_dir))),
+            git_cache_dir=Path(env.get("PRISM_GIT_CACHE_DIR", str(cls.git_cache_dir))),
+            git_stall_timeout_s=parse_positive(env, "PRISM_GIT_STALL_TIMEOUT_S", default=cls.git_stall_timeout_s),
+            git_fetch_timeout_s=parse_positive(env, "PRISM_GIT_FETCH_TIMEOUT_S", default=cls.git_fetch_timeout_s),
+            git_cache_max_mb=parse_positive(env, "PRISM_GIT_CACHE_MAX_MB", default=cls.git_cache_max_mb),
         )
 
 
@@ -210,6 +237,14 @@ def parse_count(env: Mapping[str, str], name: str, *, default: int) -> int:
     if not value.isdigit():
         raise ValueError(f"{name}={env[name]!r}: expected a whole number >= 0")
     return int(value)
+
+
+def parse_positive(env: Mapping[str, str], name: str, *, default: int) -> int:
+    """A whole number >= 1, or `default` when blank. Anything else stops startup."""
+    value = parse_count(env, name, default=default)
+    if value < 1:
+        raise ValueError(f"{name}={env[name]!r}: expected a whole number >= 1")
+    return value
 
 
 def advisory_budget_from(env: Mapping[str, str]) -> int | None:

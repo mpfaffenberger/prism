@@ -55,6 +55,8 @@ reviews.example.org {
 
 For a persistent systemd service, adapt [the example Quadlet](../deploy/web/prism.container) rather than installing it verbatim: change its host paths, env files and network to match your proxy. That example uses a shared container network rather than publishing port 8000.
 
+Keep `/var/lib/prism` on a persistent volume: besides the review database it holds `git-cache/`, one blobless object cache per reviewed repository. A review downloads only the commits and files the cache lacks, so only a repository's first review fetches its whole tree, and that fill carries on in the background if the review runs out of time. A fetch fails only after making no progress for `PRISM_GIT_STALL_TIMEOUT_S` seconds (default 120), or after `PRISM_GIT_FETCH_TIMEOUT_S` (default 3600) in all. Each cache is pruned daily to the commits reviewed in the last week, and dropped if it's still over `PRISM_GIT_CACHE_MAX_MB` (default 4096). `PRISM_GIT_CACHE_DIR` moves it.
+
 ### 4. Install and verify
 
 Open the **install** URL printed by `convert.sh` and select just the repositories to review. Open a non-draft PR there, or as its author comment `@YOUR-APP-SLUG review` on an existing open PR. Use the actual slug GitHub returned, not the display name or the hosted bot's handle. Look for the `autoreviewer` check on the head commit; that's also the name to require in branch protection. If nothing appears, inspect the App's **Advanced → Recent deliveries** first: verify the delivery URL and response status before troubleshooting review or model logs.

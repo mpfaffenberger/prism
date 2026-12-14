@@ -12,21 +12,30 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
+import re
 import signal
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from autoreviewer.github import Repo
 from autoreviewer.review.diff import ChangedPath, added_lines, parse_changes, split_git_diff
+
+if TYPE_CHECKING:
+    from autoreviewer.review.gitcache import GitCache
 
 BASE, HEAD, PREVIOUS = "base", "head", "previous"
 """Branch names the reviewers use: `git diff base head` is exactly the PR's change, and
 `git diff previous head` is what changed since the last review (when resuming one)."""
 
 GIT_TIMEOUT_S = 300.0
+"""Wall-clock limit for local git calls."""
+GIT_STALL_S = 120.0
+"""A fetch is stopped after this long without progress: GitHub can be slow (hundreds of KB/s) but not stuck."""
+GIT_FETCH_TIMEOUT_S = 3600.0
+"""A fetch is stopped after this long even while it makes progress (a large repository's first fill)."""
 MAX_GIT_OUTPUT = 8 * 1024 * 1024
 
 # Config that must hold for every git call on attacker-controlled content.
@@ -67,58 +76,168 @@ def _env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_TERMINAL_PROMPT": "0",
+        "GIT_NO_LAZY_FETCH": "1",  # a blobless cache never reaches out on its own, only through explicit fetches
         "LC_ALL": "C",
     }
     return {**env, **(extra or {})}
 
 
-async def run_git(root: Path, *args: str, env: Mapping[str, str] | None = None) -> str:
+async def run_git(
+    root: Path,
+    *args: str,
+    env: Mapping[str, str] | None = None,
+    input: str | None = None,
+    stall: float | None = None,
+    timeout: float | None = None,
+) -> str:
+    """Run git on `root` and return its stdout (at most MAX_GIT_OUTPUT). It's stopped after `timeout` seconds
+    (GIT_TIMEOUT_S by default) and, with `stall`, after that long without any output: a fetch run with
+    `--progress` keeps reporting while it moves, however slowly."""
     command = ["git", *(part for setting in _SAFE_CONFIG for part in ("-c", setting)), *args]
+    limit = GIT_TIMEOUT_S if timeout is None else timeout
     spawn = asyncio.create_task(
         asyncio.create_subprocess_exec(
             *command,
             cwd=root,
             env=_env(env),
-            stdin=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.DEVNULL if input is None else asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
     )
+    exchange: asyncio.Task[tuple[bytes, bytes]] | None = None
     try:
         # Cancellation during spawn must not lose the handle to the group we just created.
         process = await asyncio.shield(spawn)
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=GIT_TIMEOUT_S)
-    except (TimeoutError, asyncio.CancelledError) as error:
-        process = await spawn
-        # Git may have exited while a helper still holds the output pipes open.
-        with suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
-        await process.communicate()  # drain any buffered output and wait for Git
-        if isinstance(error, asyncio.CancelledError):
-            raise
-        raise GitError(f"git {args[0]} timed out after {GIT_TIMEOUT_S:g}s") from None
+        progress = _Progress()
+        exchange = asyncio.create_task(_exchange(process, input, progress))
+        expired = await _watch(exchange, progress, limit=limit, stall=stall)
+    except asyncio.CancelledError:
+        await _stop(await spawn, exchange)
+        raise
+    if expired:
+        await _stop(process, exchange)
+        raise GitError(f"git {args[0]} {expired}")
+    stdout, stderr = exchange.result()
     if process.returncode != 0:
-        raise GitError(f"git {args[0]} failed: {stderr.decode(errors='replace').strip()[:500]}")
-    return stdout[:MAX_GIT_OUTPUT].decode(errors="replace")
+        raise GitError(f"git {args[0]} failed: {_error_text(stderr)}")
+    return stdout.decode(errors="replace")
+
+
+class _Progress:
+    def __init__(self) -> None:
+        self.last = asyncio.get_running_loop().time()
+
+
+async def _exchange(process: asyncio.subprocess.Process, input: str | None, progress: _Progress) -> tuple[bytes, bytes]:
+    """Feed stdin, drain stdout (its head) and stderr (its tail), noting when output last arrived."""
+
+    async def feed() -> None:
+        assert process.stdin is not None
+        with suppress(BrokenPipeError, ConnectionResetError):
+            process.stdin.write((input or "").encode())
+            await process.stdin.drain()
+            process.stdin.close()
+
+    async def drain(stream: asyncio.StreamReader | None, keep_tail: bool) -> bytes:
+        kept = bytearray()
+        while stream is not None and (chunk := await stream.read(65536)):
+            progress.last = asyncio.get_running_loop().time()
+            kept += chunk
+            if keep_tail:
+                del kept[:-_STDERR_TAIL]
+            else:
+                del kept[MAX_GIT_OUTPUT:]
+        return bytes(kept)
+
+    feeding = asyncio.create_task(feed()) if input is not None else None
+    stdout, stderr = await asyncio.gather(drain(process.stdout, False), drain(process.stderr, True))
+    if feeding is not None:
+        await feeding
+    await process.wait()
+    return stdout, stderr
+
+
+async def _watch(
+    task: asyncio.Task[tuple[bytes, bytes]], progress: _Progress, *, limit: float, stall: float | None
+) -> str:
+    """Wait for `task`; "" when it finished, else why it was given up on."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + limit
+    while True:
+        now = loop.time()
+        if now >= end:
+            return f"timed out after {limit:g}s"
+        if stall is not None and now - progress.last >= stall:
+            return f"made no progress for {stall:g}s"
+        left = end - now if stall is None else min(end, progress.last + stall) - now
+        done, _ = await asyncio.wait({task}, timeout=left)
+        if done:
+            return ""
+
+
+async def _stop(process: asyncio.subprocess.Process, exchange: asyncio.Task[tuple[bytes, bytes]] | None) -> None:
+    # Git may have exited while a helper still holds the output pipes open.
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+    if exchange is None:
+        await process.communicate()  # drain any buffered output and wait for Git
+    else:
+        with suppress(Exception):
+            await exchange
+
+
+_STDERR_TAIL = 64 * 1024
+
+
+def _error_text(stderr: bytes) -> str:
+    """Git's own error lines, without the progress meter that `--progress` interleaves with them."""
+    lines = [line.strip() for line in re.split(r"[\r\n]+", stderr.decode(errors="replace")) if line.strip()]
+    errors = [line for line in lines if line.startswith(("fatal:", "error:"))]
+    return "\n".join(errors or lines[-5:])[:500]
+
+
+def _auth(token: str | None) -> dict[str, str]:
+    """The token as an extraheader through the environment: never written to any repository's config."""
+    if not token:
+        return {}
+    header = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    return {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+        "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {header}",
+    }
 
 
 async def fetch(
-    dest: Path, *, url: str, head: str, base: str, token: str | None = None, previous: str | None = None
+    dest: Path,
+    *,
+    url: str,
+    head: str,
+    base: str,
+    token: str | None = None,
+    previous: str | None = None,
+    cache: GitCache | None = None,
 ) -> Workspace:
-    """Init `dest`, fetch the commits, check out the head, and name them `base`/`head` (and `previous`)."""
+    """Init `dest`, fetch the commits, check out the head, and name them `base`/`head` (and `previous`).
+
+    With a `cache`, the commits are fetched into it first (gitcache.py) and `dest` is fetched from it."""
+    if cache is None:
+        return await _fetch(dest, url=url, auth=_auth(token), head=head, base=base, previous=previous)
+    optional = [previous] if previous else []
+    async with cache.filled(url, _auth(token), required=[head, base], optional=optional) as local:
+        return await _fetch(dest, url=local, auth={}, head=head, base=base, previous=previous)
+
+
+async def _fetch(
+    dest: Path, *, url: str, auth: Mapping[str, str], head: str, base: str, previous: str | None
+) -> Workspace:
     dest.mkdir(parents=True, exist_ok=True)
     await run_git(dest, "init", "-q", ".")
-    auth: dict[str, str] = {}
-    if token:
-        header = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-        auth = {
-            "GIT_CONFIG_COUNT": "1",
-            "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
-            "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {header}",
-        }
+    network = {"env": auth, "stall": GIT_STALL_S, "timeout": GIT_FETCH_TIMEOUT_S}
     commits = list(dict.fromkeys(c for c in (head, base) if c))  # unique, order kept
-    await run_git(dest, "fetch", "-q", "--depth=1", "--no-tags", url, *commits, env=auth)
+    await run_git(dest, *_FETCH, "--depth=1", url, *commits, **network)
     await run_git(dest, "checkout", "-q", "--detach", head)
     await run_git(dest, "branch", "-q", "-f", BASE, base)
     await run_git(dest, "branch", "-q", "-f", HEAD, head)
@@ -126,12 +245,16 @@ async def fetch(
         # Best effort: after a force-push the last reviewed head may be gone, so this fetch can fail. Losing it
         # costs only the re-anchoring: carried findings keep the old head's line numbers (job._carry).
         try:
-            await run_git(dest, "fetch", "-q", "--depth=1", "--no-tags", url, previous, env=auth)
+            await run_git(dest, *_FETCH, "--depth=1", url, previous, **network)
         except GitError:
             previous = None
     if previous:
         await run_git(dest, "branch", "-q", "-f", PREVIOUS, previous)
     return Workspace(root=dest, base=base, head=head, previous=previous)
+
+
+_FETCH = ("fetch", "--progress", "--no-tags")
+"""`--progress`, not `-q`: progress output is what tells a slow fetch from a stuck one (run_git's `stall`)."""
 
 
 DIFF_ARGS = ("--no-color", "--no-ext-diff", "--no-textconv", "-M")
@@ -182,24 +305,30 @@ async def read_lines_since_previous(workspace: Workspace) -> dict[str, frozenset
 
 
 class GitHubSource:
-    """Fetches from github.com with a single-repo, read-only installation token."""
+    """Fetches from github.com with a single-repo, read-only installation token, through the cache if given."""
 
-    def __init__(self, tokens: _TokenSource) -> None:
+    def __init__(self, tokens: _TokenSource, cache: GitCache | None = None) -> None:
         self._tokens = tokens
+        self._cache = cache
 
     async def checkout(self, repo: Repo, *, head: str, base: str, dest: Path, previous: str | None = None) -> Workspace:
         token = await self._tokens.read_token(repo)
-        return await fetch(dest, url=repo.clone_url, head=head, base=base, token=token, previous=previous)
+        return await fetch(
+            dest, url=repo.clone_url, head=head, base=base, token=token, previous=previous, cache=self._cache
+        )
 
 
 class PublicSource:
     """Fetches from github.com anonymously (public repos) or with a caller's token (on-demand reviews)."""
 
-    def __init__(self, token: str | None = None) -> None:
+    def __init__(self, token: str | None = None, cache: GitCache | None = None) -> None:
         self._token = token
+        self._cache = cache
 
     async def checkout(self, repo: Repo, *, head: str, base: str, dest: Path, previous: str | None = None) -> Workspace:
-        return await fetch(dest, url=repo.clone_url, head=head, base=base, token=self._token, previous=previous)
+        return await fetch(
+            dest, url=repo.clone_url, head=head, base=base, token=self._token, previous=previous, cache=self._cache
+        )
 
 
 class _TokenSource(Protocol):

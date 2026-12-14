@@ -170,7 +170,7 @@ def run(argv: list[str] | None = None) -> int:
         review = review_pr(
             ref,
             reader=PublicGitHub(token),
-            source=PublicSource(token),
+            source=PublicSource(token, settings.git_cache()),
             agents=agents,
             work_dir=settings.work_dir,
             block_at=settings.block_at_priority,

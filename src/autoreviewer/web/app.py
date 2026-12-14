@@ -543,7 +543,7 @@ def conversation_deps(settings: Settings, github: GitHubApp, plan: ModelPlan | N
 
     return ConversationDeps(
         github=github,
-        source=GitHubSource(github),
+        source=GitHubSource(github, settings.git_cache()),
         agents=lambda workspace: conversation_agent(
             model, workspace, compact_at=compact_at, thinking=plan.reasoning.get(CONVERSATION) if plan.prism else None
         ),
@@ -626,7 +626,7 @@ def main() -> None:
     pool = plan.pool
     deps = ReviewDeps(
         github=github,
-        source=GitHubSource(github),
+        source=GitHubSource(github, settings.git_cache()),
         agents=agents,
         blocking=blocking,
         advisory=advisory,
