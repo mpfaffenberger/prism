@@ -69,7 +69,7 @@ def test_never_blocks(kind: str) -> None:
 
 def test_the_footer_names_them() -> None:
     note = models_note(with_lenses(docs=True, tests=True, dry=False))
-    assert note.endswith(f"; docs and tests by `{DEEPSEEK}`, verified by `{QWEN}`")
+    assert note == f"correctness, security, docs and tests by `{DEEPSEEK}`, verified by `{QWEN}`"
 
 
 def test_every_lens_has_both_prompts() -> None:

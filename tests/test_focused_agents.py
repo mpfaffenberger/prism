@@ -836,16 +836,15 @@ async def test_blocking_continuation_only_covers_changed_since_files(tmp_path: P
 
 def test_models_note_focused_mode_matches_actual_finders_and_independent_verifiers() -> None:
     base = Settings(app_id=1, app_slug="s", webhook_secret="w", private_key="k", boodleton_api_key="b")
-    # With DRY + docs + tests on, focused advisory runs on DRY's finder (QWEN) and falls back docs/tests
-    # checkers from QWEN to dry.verifier (DEEPSEEK).
+    # With DRY + docs + tests on, every focused finder uses DeepSeek and every independent verifier uses Qwen.
     all_adv = replace(base, dry=True, docs=True, tests=True, focused_agents=True)
-    assert models_note(all_adv) == f"correctness, security, DRY, docs and tests by `{QWEN}`, verified by `{DEEPSEEK}`"
-    # Pinned security=DEEPSEEK, security.verifier=QWEN still runs security in the blocking finder on QWEN,
-    # with security's checker falling back to correctness.verifier (DEEPSEEK).
+    assert models_note(all_adv) == f"correctness, security, DRY, docs and tests by `{DEEPSEEK}`, verified by `{QWEN}`"
+    # A security verifier pinned to the focused correctness finder collides with it, so the checker falls
+    # back to correctness.verifier (Qwen) and the footer keeps one pair.
     pinned = replace(
         base,
-        models=models_from({"PRISM_MODELS": f"security={DEEPSEEK},security.verifier={QWEN}"}),
+        models=models_from({"PRISM_MODELS": f"security={QWEN},security.verifier={DEEPSEEK}"}),
         dry=True,
         focused_agents=True,
     )
-    assert models_note(pinned) == f"correctness, security and DRY by `{QWEN}`, verified by `{DEEPSEEK}`"
+    assert models_note(pinned) == f"correctness, security and DRY by `{DEEPSEEK}`, verified by `{QWEN}`"

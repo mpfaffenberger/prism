@@ -5,5 +5,5 @@ They are read from the profile by the role each plays for correctness, so no tes
 
 from autoreviewer.servers import DEFAULT_MODELS
 
-QWEN = DEFAULT_MODELS["correctness"]
-DEEPSEEK = DEFAULT_MODELS["correctness.verifier"]
+QWEN = DEFAULT_MODELS["correctness.verifier"]
+DEEPSEEK = DEFAULT_MODELS["correctness"]
